@@ -651,7 +651,7 @@ impl Maps {
                     self.tiles = None;
                     moving = true;
                 }
-                moving |= online.status != before;
+                moving |= online.status != before && self.sites.is_empty();
             }
         }
         self.seen.clear();

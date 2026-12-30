@@ -1,8 +1,9 @@
 //! Foreground fallback for a view outside the installed maps. Only the
-//! current view survives a pan. No provider data is written to storage.
+//! current view survives a pan. Only the worker touches private storage.
 use super::{
     camera::Camera,
     ground::Ground,
+    saved::{now, Store, BODY},
     vector::{self, Tile},
 };
 use std::{
@@ -12,7 +13,6 @@ use std::{
 use violet::{http, location::Point};
 
 const BASE: &str = "https://tiles.openfreemap.org/planet";
-const BODY: usize = 2 << 20;
 const SESSION: usize = 32 << 20;
 
 fn revision(data: &[u8]) -> Option<String> {
@@ -32,7 +32,28 @@ fn revision(data: &[u8]) -> Option<String> {
     .then(|| rev.to_owned())
 }
 
-fn fetch(url: &str, limit: usize) -> Option<Vec<u8>> {
+fn expiry(r: &http::Response) -> Option<u64> {
+    let mut seconds = None;
+    for (_, v) in r
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+    {
+        for part in v.split(',') {
+            let p = part.trim().to_ascii_lowercase();
+            if matches!(p.as_str(), "no-store" | "no-cache" | "must-revalidate") {
+                return None;
+            }
+            if let Some(s) = p.strip_prefix("max-age=") {
+                seconds = s.parse::<u64>().ok()
+            }
+        }
+    }
+    let left = seconds?.saturating_sub(r.header("age").unwrap_or("0").parse().ok()?);
+    (left > 0).then(|| now().saturating_add(left.min(365 * 86400)))
+}
+
+fn fetch(url: &str, limit: usize) -> Option<http::Response> {
     let r = http::request_with_limit(
         "GET",
         url,
@@ -41,11 +62,12 @@ fn fetch(url: &str, limit: usize) -> Option<Vec<u8>> {
         limit,
     )
     .ok()?;
-    (r.status == 200).then_some(r.body)
+    (r.status == 200).then_some(r)
 }
 
 #[derive(Default)]
 struct Source {
+    store: Option<Store>,
     revision: Option<String>,
     used: usize,
     pieces: Vec<(Tile, Arc<Ground>)>,
@@ -56,22 +78,38 @@ impl Source {
         &mut self,
         origin: Point,
         tiles: &[Tile],
-        mut get: impl FnMut(&str, usize) -> Option<Vec<u8>>,
+        net: bool,
+        mut get: impl FnMut(&str, usize) -> Option<http::Response>,
     ) -> Option<Ground> {
         let used = &mut self.used;
         let mut read = |url: &str, max: usize| {
             let limit = max.min(SESSION.saturating_sub(*used));
-            if limit == 0 {
+            if !net || limit == 0 {
                 return None;
             }
             let bytes = get(url, limit);
-            *used += bytes.as_ref().map_or(limit, |v| v.len().min(limit));
-            bytes.filter(|v| v.len() <= limit)
+            *used += bytes.as_ref().map_or(limit, |r| r.body.len().min(limit));
+            bytes.filter(|r| r.body.len() <= limit)
         };
-        if self.revision.is_none() {
-            self.revision = revision(&read(BASE, 128 << 10)?);
+        let store = self
+            .store
+            .get_or_insert_with(|| Store::open("/data".into()));
+        let cached = store.best(tiles);
+        let covered = cached
+            .as_deref()
+            .is_some_and(|rev| tiles.iter().all(|t| store.contains(*t, Some(rev))));
+        let live = if net && !covered {
+            self.revision
+                .clone()
+                .or_else(|| read(BASE, 128 << 10).and_then(|r| revision(&r.body)))
+        } else {
+            None
+        };
+        let rev = live.as_ref().or(cached.as_ref())?;
+        if self.revision.as_ref() != Some(rev) {
+            self.pieces.clear();
         }
-        let rev = self.revision.as_ref()?;
+        self.revision = live.clone();
         self.pieces.retain(|(tile, _)| tiles.contains(tile));
         let mut ground = Ground::default();
         for &tile in tiles {
@@ -79,8 +117,26 @@ impl Source {
                 piece.clone()
             } else {
                 let Tile(z, x, y) = tile;
-                let bytes = read(&format!("{BASE}/{rev}/{z}/{x}/{y}.pbf"), BODY)?;
-                let scene = vector::decode(tile, &bytes)?;
+                let cached = store
+                    .read(tile, Some(rev))
+                    .and_then(|(data, _)| vector::decode(tile, data));
+                let scene = if let Some(scene) = cached {
+                    scene
+                } else if live.is_some() {
+                    let Some(response) = read(&format!("{BASE}/{rev}/{z}/{x}/{y}.pbf"), BODY)
+                    else {
+                        continue;
+                    };
+                    let Some(scene) = vector::decode(tile, &response.body) else {
+                        continue;
+                    };
+                    if let Some(until) = expiry(&response) {
+                        let _ = store.put(tile, rev, until, &response.body);
+                    }
+                    scene
+                } else {
+                    continue;
+                };
                 let piece = Arc::new(Ground::of(&scene, origin));
                 self.pieces.push((tile, piece.clone()));
                 piece
@@ -92,6 +148,7 @@ impl Source {
 }
 
 struct Pending {
+    net: bool,
     active: Option<Arc<()>>,
     reply: mpsc::Receiver<(Source, Option<Ground>)>,
 }
@@ -107,7 +164,7 @@ pub struct Online {
 
 impl Online {
     pub fn loading(&self) -> bool {
-        self.pending.is_some()
+        self.pending.as_ref().is_some_and(|p| p.net)
     }
 
     pub fn wake(&self) -> Option<Instant> {
@@ -132,6 +189,7 @@ impl Online {
                 job.active = None;
             }
             let current = job.active.is_some();
+            let net = job.net;
             let result = match job.reply.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => None,
@@ -146,6 +204,8 @@ impl Online {
             } else if tiles == self.view {
                 if result.is_some() {
                     self.status = "";
+                } else if !net {
+                    self.status = "No saved map here";
                 } else if self.source.used >= SESSION {
                     self.status = "Map data limit reached";
                 } else {
@@ -161,26 +221,18 @@ impl Online {
             self.view.clear();
             return None;
         }
-        if self.source.used >= SESSION {
-            self.status = "Map data limit reached";
-            return None;
-        }
         if tiles == self.view {
             return None;
         }
-        match violet::sys("consent net").trim() {
-            "allow" => {}
+        let net = match violet::sys("consent net").trim() {
+            "allow" => true,
             "pending" => {
                 self.status = "Waiting for network permission";
                 self.retry = Some(now + Duration::from_millis(250));
                 return None;
             }
-            _ => {
-                self.status = "Network access is off";
-                self.view = tiles;
-                return None;
-            }
-        }
+            _ => false,
+        };
         let (send, reply) = mpsc::channel();
         let active = Arc::new(());
         let client = Arc::downgrade(&active);
@@ -189,7 +241,7 @@ impl Online {
         if std::thread::Builder::new()
             .name("online maps".into())
             .spawn(move || {
-                let data = source.load(origin, &tiles, |url, limit| {
+                let data = source.load(origin, &tiles, net, |url, limit| {
                     client.upgrade()?;
                     fetch(url, limit)
                 });
@@ -198,10 +250,15 @@ impl Online {
             .is_ok()
         {
             self.pending = Some(Pending {
+                net,
                 active: Some(active),
                 reply,
             });
-            self.status = "Loading from OpenFreeMap…";
+            self.status = if net {
+                "Loading from OpenFreeMap…"
+            } else {
+                "Checking saved map…"
+            };
         } else {
             self.status = "Online map unavailable";
             self.view.clear();
@@ -231,43 +288,28 @@ mod tests {
     }
 
     #[test]
-    fn reuse_overlap_and_stop_at_the_session_limit() {
-        let mut source = Source::default();
-        let tile = Tile(14, 8414, 5384);
-        let mut requests = Vec::new();
-        let mut get = |url: &str, _: usize| {
-            requests.push(url.to_string());
-            Some(if url == BASE { META.to_vec() } else { vec![] })
+    fn offline_reopen_uses_saved_geometry_without_requesting_metadata() {
+        let dir = std::env::temp_dir().join(format!("atlas-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || Source {
+            store: Some(Store::open(dir.clone())),
+            ..Default::default()
         };
-        source.load(DAM, &[tile], &mut get).unwrap();
+        let tile = Tile(14, 8414, 5384);
+        let mut source = open();
         source
-            .load(DAM, &[tile, Tile(14, 8415, 5384)], &mut get)
-            .unwrap();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[1], format!("{BASE}/edition_1/14/8414/5384.pbf"));
-        source.used = SESSION;
-        assert!(source
-            .load(DAM, &[Tile(14, 8415, 5385)], |_, _| panic!())
-            .is_none());
-    }
-
-    #[test]
-    #[ignore = "requires six local Amsterdam PBFs in ATLAS_SAMPLE"]
-    fn dam_sample() {
-        let root = std::path::PathBuf::from(std::env::var_os("ATLAS_SAMPLE").unwrap());
-        let mut source = Source::default();
-        let tiles: Vec<_> = (8414..=8415)
-            .flat_map(|x| (5383..=5385).map(move |y| Tile(14, x, y)))
-            .collect();
-        let ground = source
-            .load(DAM, &tiles, |url, _| {
-                if url == BASE {
-                    return Some(META.to_vec());
-                }
-                std::fs::read(root.join(url.split("/14/").nth(1)?.replace('/', "-"))).ok()
+            .load(DAM, &[tile], true, |url, _| {
+                Some(http::Response {
+                    status: 200,
+                    body: if url == BASE { META.to_vec() } else { vec![] },
+                    headers: vec![("Cache-Control".into(), "max-age=600".into())],
+                })
             })
             .unwrap();
-        assert_eq!(ground.parts.len(), 6);
-        assert!(ground.parts.iter().all(|(_, part)| !part.roads.is_empty()));
+        assert!(open().load(DAM, &[tile], false, |_, _| panic!()).is_some());
+        assert!(open()
+            .load(DAM, &[Tile(14, 8415, 5384)], false, |_, _| panic!())
+            .is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

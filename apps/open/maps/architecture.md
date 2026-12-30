@@ -32,3 +32,17 @@ Atlas ground. The existing pixel cache, renderer and five styles draw it.
 The foreground view owns the reply. A newer view can reuse overlapping
 geometry, but an obsolete reply cannot replace the map. Leaving Maps
 retires the view. A request already in progress may finish.
+
+## Reopening a viewed area
+
+The source worker keeps up to 48 compressed responses in Maps' private
+storage, with a 32 MiB limit plus a temporary replacement. A slot records
+XYZ coordinates, provider revision, expiry and recency. A complete
+replacement is renamed into place. A corrupt or expired entry is a miss.
+Only responses with usable cache lifetimes are eligible for storage.
+
+The worker chooses one revision for a view. Mixing editions at a tile
+boundary can make a road end in the middle of the screen. A network
+denial still permits reading valid slots. Compass cannot read them.
+These are evictable tiles, so revisiting a place offline can show only
+part of the view.
