@@ -528,7 +528,9 @@ impl Maps {
             (self.flight.is_some() && c.same_style(self.style)) || c.covers(&cam, self.style)
         });
         let corridor = self.flight.filter(|_| !self.tiles.as_ref().is_some_and(Cache::prepared)).map(|f| f.corridor());
-        self.online.update(origin, cam, self.style, reuse, corridor);
+        let velocity = self.touch.as_ref().filter(|_| self.dragging_map())
+            .and_then(|t| t.trail.speed(self.frame?));
+        self.online.update(origin, cam, self.style, reuse, corridor, velocity);
     }
 
     fn receive_tiles(&mut self) -> bool {
@@ -545,6 +547,9 @@ impl Maps {
         };
         let Some(update) = self.online.poll(budget) else { return false };
         let sites = match update {
+            Update::Margin(ground) => {
+                return self.tiles.as_mut().is_some_and(|cache| cache.extend_margin(&self.ground, ground));
+            }
             Update::Base(mut frame) => {
                 if frame.preview && frame.cache.is_none() {
                     let target = self.flight.map_or_else(|| self.camera(), |f| f.end);
@@ -777,7 +782,11 @@ impl Maps {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
         let camera = self.online.showing.then(|| self.camera());
-        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now, camera));
+        let in_motion = camera.is_some() && !self.still_online();
+        let mut moving = self.tiles.as_mut().is_some_and(|cache| {
+            cache.motion(in_motion);
+            cache.ready(now, camera)
+        });
         moving |= self.street_fade.animating && self.origin.is_some();
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
@@ -1307,6 +1316,8 @@ impl Maps {
         if self.words_have(device::TOUCH_DOWN, x, y) {
             return;
         }
+        // Interrupt optional work before processing a new gesture.
+        if let Some(cache) = &mut self.tiles { cache.motion(true); }
         let top = self.tray_top();
         let mut from = 0.0;
         let mut caught = false;

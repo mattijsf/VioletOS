@@ -201,3 +201,16 @@ if the source cannot supply it. The map does no route planning.
 
 The host replay drives a return from 3 km away with a fixed set of poses.
 It isolates drawing and overlay cost from network delay and emulation.
+
+## Anticipating a pan
+
+Once the visible view and its annotations are complete, the planner can
+request up to three extra detail tiles ahead of a swipe and the overview
+tiles that support them. This can disclose an area just beyond the screen.
+The same permission, download slots and byte limits apply.
+
+Speculative work has a separate reply channel. It may extend the margin
+of the current raster. It cannot change search results, pins or the active
+view. A turn drops the old prediction. An incompatible source revision
+cannot extend the grid. The last complete overview stays available until
+a suitable replacement is ready.
