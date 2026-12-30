@@ -1,5 +1,7 @@
 //! Keep the ground in device pixels at one scale. A pan copies rows of the same
 //! tiles. A zoom samples them until the new scale is ready. Names never enter a tile.
+mod composite;
+mod fade;
 mod pool;
 mod pacing;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -185,6 +187,7 @@ pub struct Cache {
     previous: Option<Layer>,
     destination: Option<Camera>,
     switched: Option<Instant>,
+    fades: fade::Fades,
 }
 
 impl Cache {
@@ -243,7 +246,7 @@ impl Cache {
         let area = map().offset(x.round() as i32, y.round() as i32);
         let front = Layer { z: cam.z, area, tiles: vec![Tile::paint(area, cam.z, ground, &tones)] };
         let first = Some(Request::new(cam, cam.z, &[]));
-        Some(Self { send, recent, pace, submitted: ground.clone(), latest: ground.clone(), departure: None, receive, fallback, wide, backdrop: Default::default(), first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None, previous: None, destination: None, switched: None })
+        Some(Self { send, recent, pace, submitted: ground.clone(), latest: ground.clone(), departure: None, receive, fallback, wide, backdrop: Default::default(), first, pending: false, last_scale: cam.z, settle: None, tones, front, overview: None, previous: None, destination: None, switched: None, fades: fade::Fades::default() })
     }
 
     /// Reuse the old grid under a new streamed view. Only a source tile
@@ -410,7 +413,9 @@ impl Cache {
                 }
             }
         }
-        let mut redraw = switching;
+        let mut redraw = self.fades.advance(now, |tiles| {
+            let _ = send.send(Work::Recycle(tiles));
+        }) || switching;
         if let Ok((id, layer)) = self.wide.try_recv() {
             if let Some(retired) = self.backdrop.accept(id, layer, &mut self.overview) {
                 let _ = send.send(Work::Recycle(retired.tiles));
@@ -465,6 +470,9 @@ impl Cache {
                 retired.push(front.tiles.swap_remove(i));
             }
         }
+        if let Some(cam) = camera.filter(|_| front.tiles.iter().chain(&retired).all(|t| t.at.width() == SIDE)) {
+            self.fades.begin(now, &cam, front, &batch, &mut retired, self.overview.as_ref());
+        }
         front.tiles.extend(batch.tiles);
         if !retired.is_empty() {
             let _ = self.send.send(Work::Recycle(retired));
@@ -485,28 +493,25 @@ impl Cache {
         if self.front.z == cam.z || self.settle.is_some_and(|at| now >= at) {
             self.settle = None;
         }
-        let before = cv.clip();
-        let visible = before.intersect(map());
-        let covered = self.front.bounds(cam).intersect(visible);
-        if covered != visible {
-            if let Some(overview) = &self.overview {
-                // Sample the overview only where it will be seen. In a zoom
-                // out, most of the screen still has full-detail tiles.
-                if overview.bounds(cam).intersect(visible) != visible {
-                    cv.fill(visible, self.tones.land);
-                }
-                for strip in exposed(visible, covered) {
-                    if !strip.is_empty() {
-                        cv.set_clip(strip);
-                        overview.paint(cv, cam, 256);
-                    }
-                }
-                cv.set_clip(before);
+        let weight = if let Some(start) = self.switched {
+            // Keep the sharper departure until close to the landing scale.
+            if self.keep_sharp_centre(cam) {
+                self.switched = Some(now);
+                256
             } else {
-                cv.fill(visible, self.tones.land);
+                let t = now.saturating_duration_since(start).as_secs_f32() / crate::FADE_TIME.as_secs_f32();
+                (256. * (1. - t.clamp(0., 1.))) as u32
             }
-        }
-        self.front.paint(cv, cam, 256);
+        } else {
+            0
+        };
+        composite::Layers {
+            front: &self.front,
+            previous: self.previous.as_ref(),
+            overview: self.overview.as_ref(),
+            fades: &self.fades,
+            land: self.tones.land,
+        }.paint(cv, cam, now, weight);
         // There is at most one job. When it finishes we ask for the camera's
         // current view, skipping every intermediate request during a gesture.
         let target = self.paint_target(cam);
@@ -527,8 +532,12 @@ impl Cache {
                     }
                 }
             }
+            // Only a live fade can put us over three grids. Its next
+            // advance drives another frame. Recompute from the latest
+            // camera and source then, without queueing obsolete work.
             let held = self.front.tiles.len()
-                + self.previous.as_ref().map_or(0, |old| old.tiles.len());
+                + self.previous.as_ref().map_or(0, |old| old.tiles.len())
+                + self.fades.held_cells();
             if held + job.missing.len() > pool::CELL_BUDGET {
                 count!(DEFER, 1);
                 return true;
@@ -613,6 +622,51 @@ mod tests {
         finish(&mut next);
         assert!(next.settled());
         assert_eq!(next.front.tiles.len(), total);
+    }
+
+    #[test]
+    fn overlapping_fades_defer_only_the_job_and_retry_the_newest_source() {
+        let _look = crate::worn();
+        let scene = || Arc::new(Ground {
+            parts: vec![([-4000., -4000., 4000., 4000.], Arc::default())],
+            ..Ground::default()
+        });
+        let cam = Camera { x: 128., y: -128., z: 0.5 };
+        let mut cache = Cache::new(&scene(), &Tones::now(), &cam, (0., 0., 4000.)).unwrap();
+        finish(&mut cache);
+        let mut cv = Canvas::new(violet::device::W, violet::device::H);
+        let now = Instant::now();
+        let until = now + Duration::from_secs(5);
+        // Freeze animation time while several complete source updates arrive.
+        // The worker must stop taking jobs before it needs another grid.
+        let cells = cache.front.tiles.len();
+        loop {
+            let next = scene();
+            cache.revise(&next);
+            let held = cells + cache.fades.held_cells();
+            assert!(cache.show(&mut cv, &cam, now));
+            if !cache.pending {
+                assert!(held + cells > pool::CELL_BUDGET);
+                assert!(!cache.settled());
+                break;
+            }
+            assert!(held + cells <= pool::CELL_BUDGET);
+            while cache.pending {
+                assert!(Instant::now() < until);
+                cache.ready(now, Some(cam));
+                std::thread::yield_now();
+            }
+        }
+        let newest = scene();
+        cache.revise(&newest);
+        let later = now + crate::FADE_TIME;
+        assert!(cache.ready(later, Some(cam)));
+        assert_eq!(cache.fades.held_cells(), 0);
+        assert!(cache.show(&mut cv, &cam, later));
+        assert!(cache.pending);
+        finish(&mut cache);
+        assert!(Arc::ptr_eq(&cache.submitted, &newest));
+        assert_eq!(cache.front.tiles.len(), cells);
     }
 
     #[test]

@@ -172,3 +172,16 @@ The input path never has to drain the whole spare list.
 The frame loop reports elapsed time after presentation. That lets the
 painter yield between pieces of work on a shared core. Profiling builds
 also count allocations, reuse and time spent retiring buffers.
+
+## Replacing visible pixels
+
+Street detail can arrive at different times across a view. For each
+changed visible cell the compositor keeps the old pixels and blends in
+the new ones for 120 ms. Unchanged cells are copied once. The overview
+fills exposed strips, and a scale change swaps a complete grid so the
+map does not mix line widths.
+
+A fading cell still counts against the pool. When all the available
+cells are in use, the next paint job waits and is recalculated from
+the newest camera. Fades already on screen keep advancing. The
+compositor is tested against a full redraw at several opacities.
