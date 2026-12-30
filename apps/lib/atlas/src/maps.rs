@@ -4,6 +4,8 @@
 //! Installed archives and streamed tiles share the camera, styles and place layers.
 mod layers;
 mod location;
+#[cfg(test)]
+mod replay;
 use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, TOP, WIDTH};
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
@@ -198,6 +200,7 @@ pub struct Maps {
     /// bounce, and from which height to which, about which ground.
     gl: Sprung,
     glide: Option<Closer>,
+    flight: Option<super::flight::Flight>,
     panned: bool,
     pub layer: usize,
     /// How the map is drawn: an index of `sheets::STYLES` (the setting `mapStyle`).
@@ -309,6 +312,7 @@ impl Maps {
             lz: Sprung::at(camera::FIRST.log2() as f32, &named::MOVE, 0.0004),
             gl: Sprung::at(0.0, &GLIDE, 0.0004),
             glide: None,
+            flight: None,
             panned: false,
             layer: 0,
             style: sheets::chosen(),
@@ -344,6 +348,7 @@ impl Maps {
 
     /// Look at a point of the ground from a height, at once.
     pub fn look_at(&mut self, x: f64, y: f64, z: f64) {
+        self.flight = None;
         self.glide = None;
         self.gl.set(self.gl.value());
         self.vx.set(x as f32);
@@ -415,6 +420,7 @@ impl Maps {
     /// Discard the active view and its location. The private disk cache survives.
     pub fn forget(&mut self) {
         self.reader = None;
+        self.flight = None;
         self.glide = None;
         self.street_fade = Default::default();
         self.online.cancel();
@@ -479,10 +485,22 @@ impl Maps {
 
     // Flights and anchored zooms have a known endpoint. Request its data
     // once instead of cancelling downloads at every intermediate scale.
-    /// Recheck the archive when the camera leaves the loaded area.
+    fn destination(&self) -> Option<Camera> {
+        if let Some(f) = self.flight { return Some(f.end); }
+        if let Some(g) = self.glide {
+            let (x, y, l) = g.at(1.0);
+            return Some(Camera { x, y, z: 2f64.powf(l as f32 as f64) });
+        }
+        self.lz.motion.moving().then(|| Camera {
+            x: self.vx.target().into(), y: self.vy.target().into(),
+            z: 2f64.powf(self.lz.target().into()),
+        })
+    }
+
+    /// Read the shapes about the camera, if what is in memory does not reach.
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
-        let cam = self.camera();
+        let cam = self.destination().unwrap_or_else(|| self.camera());
         let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
             self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
         }) else {
@@ -493,13 +511,10 @@ impl Maps {
         self.outside = ground.is_empty();
         if self.outside {
             self.request_view(origin, cam);
-        } else {
-            if self.online.showing || self.online.waiting || was_outside {
-                self.online.cancel();
-                let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
-                self.place(places, origin);
-            }
-            self.online.showing = false;
+        } else if self.online.showing || self.online.waiting || was_outside {
+            self.online.cancel();
+            let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
+            self.place(places, origin);
         }
         if !self.outside || !self.online.showing {
             self.tiles = None;
@@ -509,14 +524,17 @@ impl Maps {
     }
 
     fn request_view(&mut self, origin: Point, cam: Camera) {
-        let reuse = self.online.showing && self.tiles.as_ref().is_some_and(|c| c.covers(&cam, self.style));
-        self.online.update(origin, cam, self.style, reuse, None);
+        let reuse = self.online.showing && self.tiles.as_ref().is_some_and(|c| {
+            (self.flight.is_some() && c.same_style(self.style)) || c.covers(&cam, self.style)
+        });
+        let corridor = self.flight.filter(|_| !self.tiles.as_ref().is_some_and(Cache::prepared)).map(|f| f.corridor());
+        self.online.update(origin, cam, self.style, reuse, corridor);
     }
 
     fn receive_tiles(&mut self) -> bool {
         use super::online::{Budget, Update};
         let Some(origin) = self.origin else { return false };
-        let budget = if self.glide.is_some() || self.lz.motion.moving() {
+        let budget = if self.flight.is_some() || self.glide.is_some() || self.lz.motion.moving() {
             Budget::Paused
         } else if self.dragging_map() || self.vx.motion.moving() || self.vy.motion.moving() {
             Budget::OneTile
@@ -528,6 +546,12 @@ impl Maps {
         let Some(update) = self.online.poll(budget) else { return false };
         let sites = match update {
             Update::Base(mut frame) => {
+                if frame.preview && frame.cache.is_none() {
+                    let target = self.flight.map_or_else(|| self.camera(), |f| f.end);
+                    if self.tiles.as_ref().is_some_and(|c| c.loses_coverage(target, &frame.ground)) {
+                        return true;
+                    }
+                }
                 if frame.ground.is_empty() && !self.online.showing {
                     return self.sites.is_empty();
                 }
@@ -693,8 +717,20 @@ impl Maps {
         }
     }
 
-    /// A long way in one go: the ground turns first, the height follows.
+    /// Short moves use springs. Longer moves open out to show both endpoints.
     fn fly(&mut self, x: f64, y: f64, z: f64) {
+        // A locate press also supersedes an unfinished double tap.
+        self.glide = None;
+        self.gl.set(0.);
+        let from = self.camera();
+        let end = Camera { x: x as f32 as f64, y: y as f32 as f64, z: 2f64.powf(z.log2() as f32 as f64) };
+        self.flight = super::flight::Flight::new(from, end, Instant::now());
+        if self.flight.is_some() {
+            self.vx.set(from.x as f32);
+            self.vy.set(from.y as f32);
+            self.lz.set(from.z.log2() as f32);
+            return;
+        }
         self.set_fineness();
         self.vx.to(x as f32, &fp::spring::spring(0.42, 1.0));
         self.vy.to(y as f32, &fp::spring::spring(0.42, 1.0));
@@ -717,10 +753,19 @@ impl Maps {
         let cam = self.camera();
         let from = self.glide.map_or(f64::from(self.lz.target()), |g| g.l1);
         let z = camera::limited(2f64.powf(from) * factor, true);
+        // Retarget from the displayed camera, carrying velocity in octaves/s
+        // across the change in span. At the zoom limit keep the existing path.
+        if self.glide.is_some_and(|g| g.l1 == z.log2()) { return; }
+        let next = Closer::about(&cam, px, py, z);
+        let span = next.l1 - next.l0;
+        if span.abs() < 1e-6 { return; }
+        let speed = self.glide.map_or(0.0, |g| {
+            f64::from(self.gl.motion.velocity) * (g.l1 - g.l0) / span
+        });
         self.set_fineness();
-        self.glide = Some(Closer::about(&cam, px, py, z));
+        self.glide = Some(next);
         self.gl.set(0.0);
-        self.gl.to(1.0, &GLIDE);
+        self.gl.thrown(1.0, speed as f32, &GLIDE);
         self.panned = true;
     }
 
@@ -765,6 +810,19 @@ impl Maps {
             if !self.gl.motion.moving() {
                 self.glide = None;
             }
+        }
+        let route = self.flight.filter(|_| self.online.showing).map(|f| f.corridor());
+        let covered = self.tiles.as_mut().is_some_and(|c| c.prepare(route));
+        if let Some(f) = &mut self.flight {
+            let frame = measure!(CAMERA, f.advance(now, route.is_none() || covered, |next| {
+                self.tiles.as_ref().is_some_and(|cache| cache.outruns_grid(next))
+            }));
+            let cam = frame.unwrap_or(f.end);
+            self.vx.set(cam.x as f32);
+            self.vy.set(cam.y as f32);
+            self.lz.set(cam.z.log2() as f32);
+            if frame.is_none() { self.flight = None; }
+            moving = true;
         }
         // A map drag can accept new ground. While a row or marker is
         // pressed its index must continue to refer to the same place.
@@ -851,7 +909,7 @@ impl Maps {
     }
 
     fn still_online(&self) -> bool {
-        self.online.showing && self.touch.is_none() && self.glide.is_none()
+        self.online.showing && self.touch.is_none() && self.glide.is_none() && self.flight.is_none()
             && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
     }
 
@@ -1274,9 +1332,12 @@ impl Maps {
         } else if y >= BOTTOM || self.origin.is_none() && y < top {
             Hold::Nothing
         } else if y < top {
-            // the map: a finger that comes down catches whatever was moving
-            let cam = self.camera();
-            self.look_at(cam.x, cam.y, cam.z);
+            // Catch a coasting pan immediately. A tap can extend a zoom,
+            // so wait for an actual drag before taking over its camera.
+            if self.glide.is_none() {
+                let cam = self.camera();
+                self.look_at(cam.x, cam.y, cam.z);
+            }
             Hold::Map
         } else if y < top + GRAB + space::S8 {
             from = self.tray.value;
@@ -1349,9 +1410,15 @@ impl Maps {
         }
         match touch.hold {
             Hold::Map => {
-                if touch.way >= 4.0 {
+                if touch.way >= 4.0 && (self.glide.is_none() || touch.way >= 6.0) {
                     // the ground follows the finger, one to one
                     let cam = self.camera();
+                    if self.glide.is_some() {
+                        self.look_at(cam.x, cam.y, cam.z);
+                        dx = x - touch.start.0;
+                        dy = y - touch.start.1;
+                    }
+                    if touch.way >= 6.0 { self.last_tap = None; }
                     self.vx.set((cam.x - f64::from(dx) / cam.z) as f32);
                     self.vy.set((cam.y + f64::from(dy) / cam.z) as f32);
                     self.panned = true;
@@ -1515,6 +1582,12 @@ impl Maps {
     fn lift(&mut self, touch: &Touch, x: f32, y: f32, now: Instant) {
         self.typing = false;
         if touch.way < 6.0 {
+            let double = self.last_tap.take().is_some_and(|last| now.saturating_duration_since(last).as_millis() < 320);
+            // Markers moving under the finger must not steal a follow-up pair.
+            if self.glide.is_some() {
+                if double { self.zoom_at(x, y, 2.0); } else { self.last_tap = Some(now); }
+                return;
+            }
             let (mut best, mut nearest, mut many) = (None, 26.0f32, None);
             for seen in &self.seen {
                 if seen.members.len() > 1 {
@@ -1540,12 +1613,12 @@ impl Maps {
             if let Some((gx, gy)) = many {
                 fp::feel::haptic("tick");
                 self.zoom_at(gx, gy, 2.4);
-            } else if self.last_tap.is_some_and(|last| now.saturating_duration_since(last).as_millis() < 320) {
+            } else if double {
                 self.zoom_at(x, y, 2.0);
-            } else if self.picked.is_some() {
-                self.pick(None, false);
+            } else {
+                if self.picked.is_some() { self.pick(None, false); }
+                self.last_tap = Some(now);
             }
-            self.last_tap = Some(now);
             return;
         }
         if let Some((sx, sy)) = touch.trail.speed(now) {
@@ -1559,7 +1632,7 @@ impl Maps {
         }
     }
 
-    /// The application leaves the front: nothing of where the handset was is kept.
+    /// Leave the foreground and cancel the current view.
     pub fn leave(&mut self) {
         self.touch = None;
         self.styles_open = false;
@@ -1610,6 +1683,57 @@ fn square_key(cv: &mut Canvas, (x, y, side): (f32, f32, f32), glyph: &str, fill:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recenter_supersedes_zoom_and_a_drag_cancels_the_destination() {
+        let mut maps = town();
+        maps.look_at(300., 200., 1.);
+        maps.zoom_at(90.,260.,2.);
+        maps.fly(0.,0.,camera::FIRST);
+        let target = maps.destination().unwrap();
+        assert_eq!((target.x, target.y), (0.,0.));
+        assert!((target.z - camera::FIRST).abs() < 1e-6);
+        let now = Instant::now();
+        maps.down(140.,200.,now);
+        maps.moved(160.,200.,now);
+        assert!(maps.destination().is_none());
+    }
+
+    #[test]
+    fn consecutive_double_taps_extend_zoom_until_a_drag_takes_over() {
+        let mut maps = town();
+        maps.look_at(0., 0., 0.25);
+        let start = Instant::now();
+        let (x, y) = (90., 260.);
+        let tap = |maps: &mut Maps, ms| {
+            let at = start + Duration::from_millis(ms);
+            maps.down(x, y, at);
+            maps.up(x, y, at);
+        };
+        tap(&mut maps, 0);
+        tap(&mut maps, 60);
+        let first = maps.glide.unwrap();
+        assert_eq!(first.l1, -1.);
+        maps.advance(start + Duration::from_millis(100));
+        let before = maps.camera();
+        maps.down(x, y, start + Duration::from_millis(110));
+        maps.advance(start + Duration::from_millis(130));
+        assert!(maps.camera().z > before.z);
+        maps.up(x, y, start + Duration::from_millis(140));
+        assert_eq!(maps.glide.unwrap().l1, first.l1);
+        let speed = f64::from(maps.gl.motion.velocity) * (first.l1 - first.l0);
+        let middle = maps.camera();
+        tap(&mut maps, 200);
+        let next = maps.glide.unwrap();
+        assert_eq!(next.l1, 0.);
+        assert_eq!(maps.camera(), middle);
+        assert!(speed > 0. && (f64::from(maps.gl.motion.velocity) * (next.l1 - next.l0) - speed).abs() < 1e-5);
+        let at = start + Duration::from_millis(220);
+        maps.down(x, y, at);
+        maps.moved(x + 12., y, at);
+        assert!(maps.glide.is_none() && maps.camera().x < middle.x);
+        assert!(maps.last_tap.is_none());
+    }
 
     #[test]
     fn coming_closer_is_one_straight_movement_and_the_ground_under_the_finger_stays() {

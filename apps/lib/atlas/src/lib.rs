@@ -6,6 +6,7 @@ mod camera;
 mod compass;
 mod destination;
 mod draw;
+mod flight;
 mod gather;
 mod ground;
 mod interface;

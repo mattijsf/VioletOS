@@ -185,3 +185,19 @@ A fading cell still counts against the pool. When all the available
 cells are in use, the next paint job waits and is recalculated from
 the newest camera. Fades already on screen keep advancing. The
 compositor is tested against a full redraw at several opacities.
+
+## Large camera moves
+
+Locate and selecting a place share the same camera controller. A short
+move uses the existing springs. For a distant target the camera pulls
+back until both endpoints fit, crosses the intervening area and settles
+at the target scale. A drag takes over immediately. Repeated double taps
+extend the zoom target from the current animation.
+
+The source plans the destination and the wider overview together. The
+painter can prepare the arrival while the camera still uses departure
+geometry. Progress accounts for available coverage, with a bounded wait
+if the source cannot supply it. The map does no route planning.
+
+The host replay drives a return from 3 km away with a fixed set of poses.
+It isolates drawing and overlay cost from network delay and emulation.

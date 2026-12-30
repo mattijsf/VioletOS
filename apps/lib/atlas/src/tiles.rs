@@ -721,6 +721,97 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_backdrop_can_launch_immediately_and_reject_a_late_reply() {
+        let _look = crate::worn();
+        let cam = Camera { x: 3000., y: 0., z: 3.2 };
+        let route = super::super::flight::Flight::new(cam, Camera { x: 0., y: 0., z: 0.24 }, Instant::now()).unwrap().corridor();
+        let data = Arc::new(Ground { parts: vec![([-12000.,-12000.,12000.,12000.], Arc::default())], ..Ground::default() });
+        let mut cache = Cache::new(&data, &Tones::now(), &cam, (3000.,0.,1250.)).unwrap();
+        finish(&mut cache);
+        cache.revise(&data);
+        cache.ready(Instant::now(), Some(cam));
+        let until = Instant::now() + Duration::from_secs(5);
+        while cache.backdrop.busy {
+            cache.ready(Instant::now(), Some(cam));
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cache.prepare(Some(route)));
+        let landing = Camera { x: 0., y: 0., z: 0.24 };
+        let partial = Ground { parts: vec![([-3000.,-3000.,3000.,100.], Arc::default())], ..Ground::default() };
+        assert!(cache.loses_coverage(landing, &partial));
+        assert!(!cache.loses_coverage(landing, &data));
+        assert!(!cache.backdrop.busy);
+        cache.prepare(None);
+        assert!(cache.loses_coverage(landing, &partial));
+        cache.ready(Instant::now(), Some(cam));
+        assert!(cache.backdrop.busy);
+        let beyond = Camera { x: 30000., ..route };
+        assert!(!cache.prepare(Some(beyond)));
+        while cache.backdrop.busy {
+            cache.ready(Instant::now(), Some(cam));
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!cache.prepare(Some(beyond)));
+    }
+
+    #[test]
+    fn fast_arrival_keeps_departure_vectors_until_the_camera_crosses() {
+        let _look = crate::worn();
+        let start = Camera { x: 3000., y: 0., z: 3.2 };
+        let end = Camera { x: 0., y: 0., z: 0.24 };
+        let now = Instant::now();
+        let flight = super::super::flight::Flight::new(start, end, now).unwrap();
+        let scene = |bounds| Arc::new(Ground { parts: vec![(bounds, Arc::default())], ..Ground::default() });
+        let from = scene([1500., -1500., 4500., 1500.]);
+        let to = scene([-2000., -2000., 2000., 2000.]);
+        let mut cache = Cache::new(&from, &Tones::now(), &start, (3000., 0., 1250.)).unwrap();
+        cache.prepare(Some(flight.corridor()));
+        cache.revise(&to);
+        assert!(Arc::ptr_eq(cache.raster_source(flight.raster(now)), &from));
+        assert!(Arc::ptr_eq(cache.raster_source(end), &to));
+        cache.release_departure();
+        assert!(cache.departure.is_none());
+    }
+
+    #[test]
+    fn flight_paints_the_endpoint_while_the_camera_is_still_moving() {
+        let _look = crate::worn();
+        let cam = Camera { x: 0., y: 0., z: 3.2 };
+        let target = Camera { x: 150., y: -50., z: 0.24 };
+        let data = Arc::new(Ground::default());
+        let mut cache = Cache::new(&data, &Tones::now(), &cam, (0.,0.,5000.)).unwrap();
+        finish(&mut cache);
+        let mut cv = Canvas::new(violet::device::W, violet::device::H);
+        cache.aim(Some(target));
+        let mid = Camera { z: 2., ..cam };
+        assert!(cache.show(&mut cv, &mid, Instant::now()));
+        assert!(cache.pending);
+        let until = Instant::now() + Duration::from_secs(5);
+        while cache.pending {
+            cache.ready(Instant::now(), Some(mid));
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.front.z, target.z * 3.);
+        assert_eq!(cache.previous.as_ref().unwrap().z, cam.z);
+        assert_eq!(cache.paint_target(&mid), target);
+        assert!(cache.show(&mut cv, &mid, Instant::now()));
+        while cache.pending {
+            cache.ready(Instant::now(), Some(mid));
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.front.z, target.z);
+        assert_eq!(cache.front.bounds(&target).intersect(map()), map());
+        assert_eq!(cache.previous.as_ref().unwrap().z, target.z * 3.);
+        cache.aim(None);
+        cache.ready(Instant::now() + crate::FADE_TIME, Some(target));
+        assert!(cache.previous.is_none());
+    }
+
+    #[test]
     fn recycled_pixels_are_fully_repainted() {
         let _look = crate::worn();
         let tones = Tones::now();

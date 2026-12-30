@@ -14,6 +14,16 @@ impl Maps {
                 self.tiles = Cache::new(&self.ground, tones, cam, region);
             }
         }
+        let destination = self
+            .flight
+            .map(|f| f.raster(self.frame.unwrap_or_else(Instant::now)))
+            .or_else(|| self.destination());
+        if let Some(tiles) = &mut self.tiles {
+            tiles.aim(destination);
+            if self.flight.is_none_or(|f| destination == Some(f.end)) {
+                tiles.release_departure();
+            }
+        }
         if !self
             .tiles
             .as_mut()
