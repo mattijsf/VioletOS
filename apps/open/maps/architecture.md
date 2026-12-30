@@ -125,3 +125,16 @@ current. The map can already be visible while these passes run.
 Street labels share collision space with the location dot and markers.
 Search uses the loaded places. A selection follows its stable place
 identifier when a tile update changes the order of results.
+
+## Browsing without a location fix
+
+Entering latitude and longitude in search sets a temporary map origin.
+For example, 52.37308, 4.89255 opens Dam Square. A manual origin can
+drive the camera and local place search but never supplies a GPS fix.
+Locate resumes positioning. Leaving Maps clears the manual view.
+
+Location reads run on a worker with one outstanding request. The UI
+polls the reply without waiting. Reacquiring a fix hides the stale dot
+and keeps the browsed area stable. Revocation clears a location-based
+view. Leaving the app drops the reader, so even a late reply cannot
+restore the old position.

@@ -2,11 +2,11 @@
 //! floats at its edge, and a tray at the foot that is search and kinds of place when closed,
 //! the list of what is near when pulled up, and the card of a place when one is chosen.
 //! Ported from os/apps/maps.js; the Earth beyond the town is not built (see camera.rs).
+mod location;
 use super::camera::{self, Camera, Sprung, Trail, BOTTOM, HEIGHT, MIDDLE, PEEK, TOP, WIDTH};
 use super::draw;
 use super::gather::{self, Gathering, Glide, Glides, Spot};
 use super::ground::{self, Ground, Taken, Tones};
-use super::online::Online;
 use super::sheets::{self, STYLES};
 use super::tiles::Cache;
 use super::world::*;
@@ -174,13 +174,15 @@ struct Touch {
 pub struct Maps {
     pub fonts: Typography,
     pub location: Location,
+    reader: Option<location::Reader>,
     fix: Option<Point>,
     origin: Option<Point>,
     you: (f64, f64),
     catalog: Vec<Atlas>,
-    ground: Arc<Ground>,
-    online: Online,
+    online: super::online::Online,
+    manual: bool,
     outside: bool,
+    ground: Arc<Ground>,
     tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
@@ -237,6 +239,19 @@ fn inside(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32) -> bool {
     x >= left && x < left + w && y >= top && y < top + h
 }
 
+fn coordinates(query: &str) -> Option<Point> {
+    let (a, b) = query.split_once(',')?;
+    let lat = a.trim().parse().ok()?;
+    let lon = b.trim().parse().ok()?;
+    ((-85.05113..=85.05113).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some(Point { lat, lon })
+}
+
+#[test]
+fn manual_coordinates_are_bounded() {
+    assert_eq!(coordinates("52.37308, 4.89255"),Some(super::online::DAM));
+    for q in ["NaN,2","90,0","0,181","Berlin"] { assert!(coordinates(q).is_none()); }
+}
+
 fn local_ground(origin: Point, cam: Camera, loaded: Option<(f64, f64, f64)>,
                 lookup: impl FnOnce(Point, f64) -> Option<Scene>) -> Option<(Arc<Ground>, f64)> {
     let need = f64::from((WIDTH / 2.0 + 12.0).hypot(BOTTOM - MIDDLE.1 + 12.0)) / cam.z;
@@ -273,13 +288,15 @@ impl Maps {
         Self {
             fonts: Typography::load(),
             location: Location::Acquiring,
+            reader: None,
             fix: None,
             origin: None,
             you: (0.0, 0.0),
             catalog,
-            ground: Arc::default(),
-            online: Online::default(),
+            online: Default::default(),
+            manual: false,
             outside: false,
+            ground: Arc::default(),
             tiles: None,
             loaded: None,
             sites: Vec::new(),
@@ -334,6 +351,11 @@ impl Maps {
     /// The handset stands here. The first fix is the origin of the map's ground.
     pub fn stand(&mut self, fix: Point) {
         let Some(origin) = self.origin.filter(|o| distance(*o, fix) < REGION / 2.0) else {
+            if self.online.showing || self.online.waiting {
+                self.online.cancel();
+                self.ground = Arc::default();
+                self.tiles = None;
+            }
             self.origin = Some(fix);
             self.fix = Some(fix);
             self.you = (0.0, 0.0);
@@ -342,8 +364,6 @@ impl Maps {
             self.look_at(0.0, 0.0, camera::FIRST);
             self.panned = false;
             self.loaded = None;
-            self.online.cancel();
-            self.outside = false;
             self.load();
             return;
         };
@@ -378,12 +398,16 @@ impl Maps {
 
     /// Discard the active view and its location. The private disk cache survives.
     pub fn forget(&mut self) {
+        self.reader = None;
+        self.glide = None;
+        self.online.cancel();
+        self.manual = false;
+        self.outside = false;
+        self.query.clear();
         self.fix = None;
         self.origin = None;
         self.tiles = None;
         self.ground = Arc::default();
-        self.online.cancel();
-        self.outside = false;
         self.loaded = None;
         self.sites.clear();
         self.names.clear();
@@ -400,9 +424,20 @@ impl Maps {
     }
 
     pub fn poll(&mut self) -> bool {
-        let read = Location::read();
+        if self.reader.is_none() {
+            self.reader = location::Reader::start(Location::read);
+        }
+        if self.reader.as_mut().is_some_and(location::Reader::request) {
+            return false;
+        }
+        self.reader = None;
+        self.update_location(Location::Unavailable)
+    }
+
+    fn update_location(&mut self, read: Location) -> bool {
         let changed = read != self.location;
         self.location = read;
+        if self.manual { return changed; }
         match read {
             Location::Fix(p) | Location::TestFix(p) => {
                 if self.fix.is_none_or(|old| distance(old, p) > 2.0) {
@@ -410,8 +445,13 @@ impl Maps {
                     return true;
                 }
             }
-            _ => {
-                if self.fix.is_some() {
+            // The foreground service can report "acquiring" between fixes.
+            // Hide the dot, but keep the camera, tiles and active gesture.
+            Location::Acquiring => {
+                self.fix = None;
+            }
+            Location::Denied | Location::Unavailable => {
+                if self.origin.is_some() {
                     self.forget();
                     return true;
                 }
@@ -420,7 +460,9 @@ impl Maps {
         changed
     }
 
-    /// Read the shapes about the camera, if what is in memory does not reach.
+    // Flights and anchored zooms have a known endpoint. Request its data
+    // once instead of cancelling downloads at every intermediate scale.
+    /// Recheck the archive when the camera leaves the loaded area.
     fn load(&mut self) {
         let Some(origin) = self.origin else { return };
         let cam = self.camera();
@@ -507,9 +549,10 @@ impl Maps {
     }
 
     pub fn status(&self) -> &'static str {
-        if self.online.showing { return ""; }
+        if self.online.showing || (self.manual && !self.ground.is_empty()) { return ""; }
         if self.online.waiting && self.ground.is_empty() { return "Loading map…"; }
         if self.outside && self.ground.is_empty() { return self.online.missing(); }
+        if self.manual && self.ground.is_empty() { return "No saved map here"; }
         match self.location {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
@@ -530,7 +573,7 @@ impl Maps {
             .filter(|&i| {
                 let place = &self.sites[i].place;
                 let own = place.layer();
-                if layer == 0 { own != PLACE || place.landmark() } else { own + 1 == layer || (own == PLACE && place.landmark()) }
+                if place.settlement() { false } else if layer == 0 { own != PLACE || place.landmark() } else { own + 1 == layer || (own == PLACE && place.landmark()) }
             })
             .collect();
         self.spots = self.shown.iter().map(|&i| Spot { id: self.sites[i].id.clone(), x: self.sites[i].x, y: self.sites[i].y }).collect();
@@ -766,16 +809,21 @@ impl Maps {
 
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
-        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake))
+        let fix = self.reader.as_ref().is_some_and(location::Reader::pending)
+            .then(|| Instant::now() + violet::frame::PERIOD);
+        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(fix).chain(self.tiles.as_ref().and_then(Cache::wake))
             .chain((self.online.waiting && (self.touch.is_none() || self.dragging_map())).then(|| Instant::now() + violet::frame::PERIOD)).min()
     }
 
-    /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
+    /// Consume service replies on the UI thread, even with no keyboard or animation.
     pub fn tick(&mut self) -> bool {
+        let changed = self.reader.as_mut().and_then(location::Reader::take)
+            .is_some_and(|fix| self.update_location(fix));
         if !self.typing {
-            return false;
+            return changed;
         }
         let (keys, mut redraw) = self.keys.tick();
+        redraw |= changed;
         for key in keys {
             redraw |= self.key(key);
         }
@@ -854,6 +902,17 @@ impl Maps {
         } else {
             fp::home_indicator(cv);
         }
+    }
+
+    fn browse(&mut self, point: Point) {
+        self.forget();
+        self.manual = true;
+        self.origin = Some(point);
+        self.query.clear();
+        let places = self.catalog.iter().filter_map(|db| db.places(point, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
+        self.place(places, point);
+        self.you = (0.,0.);
+        self.look_at(0.,0.,camera::FIRST);
     }
 
     /// The list of the ways the map is drawn (`fp-menu`): what floats is the strong surface,
@@ -968,7 +1027,7 @@ impl Maps {
     pub fn draw_as(&mut self, style: usize) {
         let style = style.min(STYLES.len() - 1);
         if style != self.style {
-            self.tiles = None;
+            if !self.online.showing { self.tiles = None; }
             self.style = style;
             sheets::keep(style);
         }
@@ -1075,7 +1134,7 @@ impl Maps {
 
     /// The scale and whose map this is, just above the tray.
     fn draw_foot(&self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
-        if self.ground.is_empty() {
+        if self.ground.is_empty() && !self.online.showing {
             return;
         }
         let edge = self.tray_top() - 10.0;
@@ -1114,7 +1173,8 @@ impl Maps {
             f.label(cv, t.readout_sm, &f.fit(t.readout_sm, &place.label(), key - space::S12 - inset), inset, y, b.ink_1);
             let metres = self.away(site);
             let bearing = (site.x - self.you.0).atan2(site.y - self.you.1).to_degrees().rem_euclid(360.0);
-            let facts = format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0);
+            let facts = if self.manual { format!("{} · {} from map origin", place.kind_name(), far(metres)) }
+                else { format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0) };
             f.label(cv, t.label, &f.fit(t.label, &facts, key - space::S12 - inset), inset, y + t.readout_sm.line + space::S4, b.ink_2);
             let on = pressed == Some(Hold::Close);
             square_key(cv, (key, y, size::CONTROL_MD), "close", if on { fp::parts::sunk() } else { b.key_well }, b.ink_1, on);
@@ -1141,7 +1201,7 @@ impl Maps {
             violet::select::words(cv, f, t.label, &self.query, left + space::S16, line_top, room, b.ink_1);
         }
         if self.query.is_empty() {
-            f.label(cv, t.label, "Search the map", left + space::S16, line_top, b.ink_4);
+            f.label(cv, t.label, if self.online.showing { "Loaded places or lat, lon" } else { "Search the map or enter lat, lon" }, left + space::S16, line_top, b.ink_4);
         } else {
             if !self.typing {
                 f.label(cv, t.label, &f.fit(t.label, &self.query, room), left + space::S16, line_top, b.ink_1);
@@ -1157,6 +1217,9 @@ impl Maps {
             let from = left + space::S4 + i as f32 * cell;
             f.label_mid(cv, t.label, word, from, from + cell, y + (field - t.label.line) / 2.0, if i == self.layer { b.ink_1 } else { b.ink_2 });
         }
+        // A collapsed tray never shows the sorted search results.
+        let (start, bottom, _) = self.list_window(0);
+        if start >= bottom { return; }
         let results = self.results();
         let (list_top, foot, _) = self.list_window(results.len());
         let window = Rect::new(map.x0, fp::px(list_top), map.x1, fp::px(foot)).intersect(map);
@@ -1199,6 +1262,7 @@ impl Maps {
 
     fn key(&mut self, key: Key) -> bool {
         if key == Key::Go {
+            if let Some(p) = coordinates(&self.query) { self.browse(p); }
             self.typing = false;
             return true;
         }
@@ -1313,10 +1377,21 @@ impl Maps {
             return;
         }
         let Some(mut touch) = self.touch.take() else { return };
-        let (dx, dy) = (x - touch.last.0, y - touch.last.1);
+        let (mut dx, mut dy) = (x - touch.last.0, y - touch.last.1);
         touch.last = (x, y);
         touch.way += dx.abs() + dy.abs();
         let off = (x - touch.start.0).hypot(y - touch.start.1);
+        // A tap belongs to the floating control, but a drag belongs to
+        // the map beneath it.
+        if self.origin.is_some() && off > gesture::SLOP && off >= 6.0
+            && matches!(touch.hold, Hold::Locate | Hold::Pen)
+        {
+            let cam = self.camera();
+            self.look_at(cam.x, cam.y, cam.z);
+            touch.hold = Hold::Map;
+            dx = x - touch.start.0;
+            dy = y - touch.start.1;
+        }
         match touch.hold {
             Hold::Map => {
                 if touch.way >= 4.0 {
@@ -1391,6 +1466,12 @@ impl Maps {
                 self.show_list(false, now);
             }
             Hold::Locate => {
+                if self.manual {
+                    self.forget();
+                    self.poll();
+                    return;
+                }
+                if self.fix.is_none() { return; }
                 fp::feel::haptic("tick");
                 // back to where you are, at the first scale
                 self.fly(self.you.0, self.you.1, camera::FIRST);
@@ -1655,6 +1736,73 @@ mod tests {
         assert!(at < 12 && maps.query == "water and bread" && maps.typing, "{at}");
         maps.key(Key::Char('x'));
         assert_eq!(maps.query.find('x'), Some(at));
+    }
+
+    #[test]
+    fn leaving_discards_an_in_flight_location_reply() {
+        use std::sync::mpsc;
+        let mut maps = Maps::with(vec![]);
+        let (start, started) = mpsc::channel();
+        let (finish, gate) = mpsc::channel();
+        maps.reader = location::Reader::start(move || {
+            start.send(()).unwrap();
+            gate.recv().unwrap();
+            Location::TestFix(HOME)
+        });
+        assert!(!maps.poll());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(maps.wake().is_some());
+        maps.leave();
+        finish.send(()).unwrap();
+        assert!(!maps.tick());
+        assert!(maps.reader.is_none() && maps.fix.is_none() && maps.origin.is_none());
+    }
+
+    #[test]
+    fn manual_browse_never_creates_a_fix_and_ends_on_leave() {
+        let mut maps = Maps::with(vec![]);
+        maps.location = Location::Denied;
+        maps.browse(super::super::online::DAM);
+        assert!(maps.manual && maps.fix.is_none());
+        maps.query = "52.37, 4.89".into();
+        maps.leave();
+        assert!(maps.origin.is_none() && maps.query.is_empty());
+    }
+
+    #[test]
+    fn acquiring_between_fixes_preserves_the_drag_but_revocation_clears_the_map() {
+        let mut maps = town();
+        maps.location = Location::TestFix(HOME);
+        maps.online.showing = true;
+        let now = Instant::now();
+        maps.down(200., 300., now);
+        maps.moved(120., 300., now);
+        let x = maps.camera().x;
+        assert!(maps.update_location(Location::Acquiring));
+        assert!(maps.fix.is_none() && maps.online.showing && maps.dragging_map());
+        assert_eq!(maps.origin, Some(HOME));
+        assert!(maps.update_location(Location::TestFix(HOME)));
+        assert_eq!(maps.camera().x, x);
+        maps.update_location(Location::Acquiring);
+        maps.update_location(Location::Denied);
+        assert!(maps.origin.is_none() && maps.sites.is_empty());
+    }
+
+    #[test]
+    fn dragging_from_a_floating_control_moves_the_map_before_release() {
+        let start = Instant::now();
+        for (x, y) in [(KEY.0 + 16., KEY.1 + 16.), (PEN.0 + 16., PEN.1 + 16.)] {
+            let mut maps = town();
+            let cam = maps.camera();
+            maps.down(x, y, start);
+            maps.moved(x, y + 2., start + Duration::from_millis(8));
+            assert!(!maps.dragging_map());
+            maps.moved(x, y + 80., start + Duration::from_millis(32));
+            assert!(maps.dragging_map());
+            assert!(((maps.camera().y - cam.y) * cam.z - 80.).abs() < 0.01);
+            maps.up(x, y + 80., start + Duration::from_millis(100));
+            assert!(!maps.styles_open && maps.panned);
+        }
     }
 
     #[test]
