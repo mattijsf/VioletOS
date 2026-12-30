@@ -1,6 +1,7 @@
 //! One decoder owns the source and its caches. The UI replaces pending
 //! work instead of queueing intermediate views during a gesture.
 use super::{
+    layers::{Budget, Gate},
     plan::supporting,
     source::{Interest, Memory, Source},
     Job, Update,
@@ -36,6 +37,7 @@ impl Pending {
 }
 
 pub(super) struct Worker {
+    gate: Arc<Gate>,
     send: mpsc::SyncSender<()>,
     pending: Arc<Mutex<Pending>>,
     receive: Option<mpsc::Receiver<Update>>,
@@ -51,6 +53,7 @@ impl Worker {
             pending: Arc::default(),
             generation: Arc::default(),
             wanted: Arc::default(),
+            gate: Arc::default(),
         };
         (worker, jobs)
     }
@@ -59,6 +62,7 @@ impl Worker {
         let (worker, jobs) = Self::channels();
         let slot = worker.pending.clone();
         let seq = worker.generation.clone();
+        let gate = worker.gate.clone();
         let latest = worker.wanted.clone();
         std::thread::Builder::new()
             .name("atlas source".into())
@@ -75,6 +79,7 @@ impl Worker {
                     };
                     let current = || seq.load(SeqCst) == id;
                     if current() {
+                        let view = job.view.clone();
                         let result = mem.stream(
                             &mut source,
                             job,
@@ -95,6 +100,14 @@ impl Worker {
                             if done.send(Update::Base(frame)).is_err() {
                                 continue;
                             }
+                            mem.annotations(
+                                &view,
+                                current,
+                                || gate.wait(current),
+                                |update| {
+                                    let _ = done.send(update);
+                                },
+                            );
                         }
                     }
                 }
@@ -103,12 +116,14 @@ impl Worker {
         Some(worker)
     }
 
-    pub(super) fn poll(&mut self) -> Result<Update, mpsc::TryRecvError> {
+    pub(super) fn poll(&mut self, budget: Budget) -> Result<Update, mpsc::TryRecvError> {
         let receive = self.receive.as_ref().ok_or(mpsc::TryRecvError::Empty)?;
+        self.gate.set(budget);
         let result = receive.try_recv();
-        if matches!(&result, Ok(Update::Base(f)) if !f.preview)
-            || matches!(result, Err(mpsc::TryRecvError::Disconnected))
-        {
+        if matches!(
+            result,
+            Ok(Update::Pins(_)) | Err(mpsc::TryRecvError::Disconnected)
+        ) {
             self.receive = None;
         }
         result
@@ -130,6 +145,7 @@ impl Worker {
         };
         self.wanted.lock().unwrap().set(tiles);
         let id = self.generation.fetch_add(1, SeqCst) + 1;
+        self.gate.set(Budget::Paused);
         let receive = self.pending.lock().unwrap().replace(id, task);
         // Release the slot lock before dropping a queued frame.
         self.receive = receive;
@@ -141,6 +157,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.wanted.lock().unwrap().set(vec![]);
         self.generation.fetch_add(1, SeqCst);
+        self.gate.set(Budget::Paused);
     }
 }
 
@@ -153,16 +170,6 @@ mod tests {
         online::{View, DAM},
     };
 
-    fn frame() -> super::super::Frame {
-        super::super::Frame {
-            cache: None,
-            ground: Arc::default(),
-            issue: None,
-            refresh: None,
-            preview: false,
-            complete: true,
-        }
-    }
     fn task() -> Option<Job> {
         Some(Job {
             reuse: false,
@@ -198,8 +205,8 @@ mod tests {
         ));
         let (id, _, reply) = slot.next.take().unwrap();
         assert_eq!(id, 4);
-        assert!(reply.send(Update::Base(frame())).is_ok());
-        assert!(matches!(fourth.try_recv(), Ok(Update::Base(_))));
+        assert!(reply.send(Update::Pins(vec![])).is_ok());
+        assert!(matches!(fourth.try_recv(), Ok(Update::Pins(_))));
     }
 
     #[test]
@@ -210,10 +217,10 @@ mod tests {
         worker.submit(task());
         jobs.try_recv().unwrap();
         let (_, _, sender) = worker.pending.lock().unwrap().next.take().unwrap();
-        assert!(sender.send(Update::Base(frame())).is_ok());
+        assert!(sender.send(Update::Streets(Default::default())).is_ok());
         let (finished, result) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let closed = sender.send(Update::Base(frame())).is_err();
+            let closed = sender.send(Update::Pins(vec![])).is_err();
             finished.send(closed).unwrap();
         });
         worker.submit(None);

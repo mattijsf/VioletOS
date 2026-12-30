@@ -27,8 +27,8 @@ pub const ROAD: [f32; 6] = [0.9, 1.5, 2.6, 3.6, 4.6, 5.6];
 
 #[derive(Default)]
 pub struct Ground {
-    // MVT geometry can extend beyond a tile. Only its owner paints each pixel.
-    pub parts: Vec<([f64; 4], std::sync::Arc<Ground>)>,
+    pub parts: Vec<([f64;4], std::sync::Arc<Ground>)>,
+    pub labels: Vec<Feature>,
     pub land: Vec<Feature>,
     pub water: Vec<Feature>,
     pub streams: Vec<Feature>,
@@ -91,6 +91,7 @@ impl Ground {
                 "water" => ground.water.push(feature(0)),
                 // Lastbook's own sets call the layer "bldg" (HANDOFF round 23); the bundled one "building"
                 "building" | "bldg" => ground.buildings.push(feature(0)),
+                "label" => ground.labels.push(feature(road_rank(&shape.class))),
                 "road" | "roads" => ground.roads.push(feature(road_rank(&shape.class))),
                 "rail" | "railway" => ground.rail.push(feature(0)),
                 _ => ground.streams.push(feature(if shape.class == "river" { 2 } else { 1 })),
@@ -99,8 +100,7 @@ impl Ground {
         ground
     }
     pub fn is_empty(&self) -> bool {
-        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty()
-            && self.buildings.is_empty() && self.streams.is_empty() && self.rail.is_empty()
+        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
     }
 }
 
@@ -217,14 +217,20 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     let before = cv.clip();
     cv.set_clip(area);
     cv.fill(area, tones.land);
+    // Paint buffered geometry only inside the tile that owns each pixel.
     if !ground.parts.is_empty() {
-        let edge = |v: f32| (v * fp::SCALE).round() as i32;
-        for &([w, s, e, n], ref part) in &ground.parts {
-            let (l, t) = cam.to_px(w, n);
-            let (r, b) = cam.to_px(e, s);
-            let clip = Rect::new(edge(l), edge(t), edge(r), edge(b)).intersect(area);
+        let bounds = |[w,s,e,n]: &[f64;4]| {
+            let (l,t) = cam.to_px(*w,*n);
+            let (r,b) = cam.to_px(*e,*s);
+            let edge = |v:f32| (v * fp::SCALE).round() as i32;
+            Rect::new(edge(l),edge(t),edge(r),edge(b)).intersect(area)
+        };
+        // A detail tile paints its own opaque land over the entire clip.
+        let start = ground.parts.iter().rposition(|(b,_)| bounds(b) == area).unwrap_or(0);
+        for (b, piece) in &ground.parts[start..] {
+            let clip = bounds(b);
             if !clip.is_empty() {
-                paint_masked(cv, part, cam, tones, clip, mask);
+                paint_masked(cv, piece, cam, tones, clip, mask);
             }
         }
         cv.set_clip(before);
@@ -554,7 +560,8 @@ pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place,
     if cam.z >= 0.95 {
         let view = cam.bounds(0.0).map(|v| v as f32);
         let mut named: Vec<&str> = Vec::new();
-        for road in &ground.roads {
+        for road in ground.roads.iter().chain(&ground.labels).chain(ground.parts.iter().flat_map(|(_, part)| part.labels.iter())) {
+            if named.len() >= 96 { break; }
             let b = road.bounds;
             if road.class < 2 || road.name.is_empty() || named.contains(&road.name.as_str()) || road.points.len() < 2 {
                 continue;
@@ -718,6 +725,11 @@ mod tests {
             }],
             ..Ground::default()
         };
+        let ground = std::sync::Arc::new(ground);
+        let mut streamed = Ground { parts: vec![
+            ([-500., -500., 0., 500.], ground.clone()),
+            ([0., -500., 500., 500.], ground.clone()),
+        ], ..Ground::default() };
         let area = Rect::new(240, 560, 480, 800);
         for style in &STYLES {
             let tones = Tones::drawn(style.sheet.as_ref());
@@ -730,6 +742,12 @@ mod tests {
                 }
             }
             assert!(whole.px.iter().eq(pieces.px.iter()), "{}", style.id);
+            for _ in 0..2 {
+                let mut tiled = Canvas::new(480, 800);
+                paint_area(&mut tiled, &streamed, &cam, &tones, area);
+                assert!(whole.px.iter().eq(tiled.px.iter()), "source seam in {}",style.id);
+                streamed.parts.reverse();
+            }
         }
     }
 

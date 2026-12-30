@@ -123,14 +123,6 @@ const RESULTS: usize = 24;
 /// Places are read once, this far about where the map was opened.
 const REGION: f64 = 30_000.0;
 
-/// A point of the map with its place on the ground (metres east and north of the origin).
-pub struct Site {
-    pub place: Place,
-    pub id: String,
-    pub x: f64,
-    pub y: f64,
-}
-
 /// A group in view this frame: its middle on the screen and its places with theirs.
 struct Seen {
     x: f32,
@@ -365,24 +357,26 @@ impl Maps {
 
     /// Lay the places of the map set on the ground about an origin.
     pub fn place(&mut self, places: Vec<Place>, origin: Point) {
+        let sites = places.into_iter().map(|p| Site::new(p, origin)).collect();
+        self.set_sites(sites, origin);
+    }
+
+    fn set_sites(&mut self, mut sites: Vec<Site>, origin: Point) {
         self.origin = Some(origin);
-        self.sites.clear();
         self.names.clear();
-        for place in places {
-            let (x, y) = offset(origin, place.point);
-            if place.settlement() {
-                self.names.push((place, x, y));
-            } else {
-                self.sites.push(Site { id: place.id(), place, x, y });
-            }
-        }
+        sites.retain(|site| {
+            if !site.place.settlement() { return true; }
+            self.names.push((site.place.clone(), site.x, site.y));
+            self.online.showing
+        });
+        self.sites = sites;
         self.picked = None;
         self.glides.clear();
         self.gathering.forget();
         self.show();
     }
 
-    /// The location is gone: nothing of where the handset was is kept.
+    /// Discard the active view and its location. The private disk cache survives.
     pub fn forget(&mut self) {
         self.fix = None;
         self.origin = None;
@@ -461,22 +455,54 @@ impl Maps {
     }
 
     fn receive_tiles(&mut self) -> bool {
-        let Some(mut frame) = self.online.poll() else { return false };
-        if frame.ground.is_empty() && !self.online.showing {
+        use super::online::{Budget, Update};
+        let Some(origin) = self.origin else { return false };
+        let budget = if self.glide.is_some() || self.lz.motion.moving() {
+            Budget::Paused
+        } else if self.dragging_map() || self.vx.motion.moving() || self.vy.motion.moving() {
+            Budget::OneTile
+        } else if self.tiles.as_ref().is_none_or(Cache::settled) {
+            Budget::Idle
+        } else {
+            Budget::Paused
+        };
+        let Some(update) = self.online.poll(budget) else { return false };
+        let sites = match update {
+            Update::Base(mut frame) => {
+                if frame.ground.is_empty() && !self.online.showing {
+                    return self.sites.is_empty();
+                }
+                self.online.showing = true;
+                if let Some(mut next) = frame.cache.take() {
+                    if let Some(old) = self.tiles.take() {
+                        next.reuse(old, &self.ground, &frame.ground);
+                    }
+                    self.tiles = Some(*next);
+                } else if frame.ground.is_empty() {
+                    self.tiles = None;
+                } else if let Some(tiles) = &mut self.tiles {
+                    tiles.revise(&frame.ground);
+                }
+                self.ground = frame.ground;
+                return true;
+            }
+            Update::Streets(streets) => {
+                self.online.streets = streets;
+                return self.online.showing;
+            }
+            Update::Pins(sites) => sites,
+        };
+        if !self.online.showing && sites.is_empty() {
             return self.sites.is_empty();
         }
-        self.online.showing = true;
-        if let Some(mut next) = frame.cache.take() {
-            if let Some(old) = self.tiles.take() {
-                next.reuse(old, &self.ground, &frame.ground);
-            }
-            self.tiles = Some(*next);
-        } else if frame.ground.is_empty() {
-            self.tiles = None;
-        } else if let Some(tiles) = &mut self.tiles {
-            tiles.revise(&frame.ground);
+        let chosen = self.picked.map(|i| self.sites[i].id.clone());
+        self.online.showing = !self.ground.is_empty() || !sites.is_empty();
+        self.set_sites(sites, origin);
+        if let Some(id) = chosen {
+            self.picked = self.sites.iter().position(|s| s.id == id);
+            if self.picked.is_none() { self.pick(None, false); }
         }
-        self.ground = frame.ground;
+        self.scroll.set(0.);
         true
     }
 
@@ -968,7 +994,8 @@ impl Maps {
         for seen in &self.seen {
             taken.push([seen.x, seen.y, 42.0, 42.0]);
         }
-        ground::names(cv, &self.fonts, &self.ground, &self.names, cam, tones, &mut taken);
+        let streets = if self.online.showing { &self.online.streets } else { &self.ground };
+        ground::names(cv, &self.fonts, streets, &self.names, cam, tones, &mut taken);
     }
 
     /// Discs, markers, the chosen one on its tail, and you.

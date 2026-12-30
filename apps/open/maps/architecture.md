@@ -108,3 +108,20 @@ is ready. The final reply carries the next retry or refresh deadline.
 A tile that overlaps the previous view can keep its existing pixels.
 The cache repaints the affected area when a new piece changes the
 ground beneath it. Only the worker performs provider and disk I/O.
+
+## Street names and places
+
+A complete ground update releases two separate passes. The source
+decodes street names first, then projects places into the current
+coordinate system. It can reuse up to 2 MiB of street data and 1 MiB
+of place data. Coarse tiles never contribute duplicate pins. A changed
+tile invalidates both of its annotation entries.
+
+The UI controls the rate of annotation work. During zoom it pauses,
+during a pan it admits one tile at a time, and once the raster settles
+it lets the worker finish. Each pass checks that the view is still
+current. The map can already be visible while these passes run.
+
+Street labels share collision space with the location dot and markers.
+Search uses the loaded places. A selection follows its stable place
+identifier when a tile update changes the order of results.

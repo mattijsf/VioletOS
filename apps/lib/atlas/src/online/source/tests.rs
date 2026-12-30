@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     camera::Camera,
     ground::Tones,
-    online::{plan::overview, DAM},
+    online::{plan::overview, Update, DAM},
 };
 use violet::faceplate::look::{settings_from, wear};
 fn fixture(url: &str, _: usize) -> std::io::Result<http::Response> {
@@ -117,11 +117,24 @@ fn foreground_cache_no_network_and_stale_generation() {
     source.fetch = |_, _| panic!("repeated request");
     let mut pan = sweep.clone();
     pan.reuse = true;
+    let view = sweep.view.clone();
     let complete = mem.load(&mut source, sweep, || true).unwrap();
     assert_eq!(complete.ground.parts.len(), 3);
     let reused = mem.load(&mut source, pan, || true).unwrap();
     assert!(reused.cache.is_none());
     assert_eq!(reused.ground.parts.len(), 3);
+    let mut layers = Vec::new();
+    mem.annotations(
+        &view,
+        || false,
+        || panic!("obsolete decode"),
+        |_| panic!("obsolete view"),
+    );
+    mem.annotations(&view, || true, || true, |layer| layers.push(layer));
+    assert!(matches!(
+        layers.as_slice(),
+        [Update::Streets(_), Update::Pins(_)]
+    ));
     // Exercise the real scheduler and decoder together, including the
     // fifth request which must wait for an available transfer slot.
     let mut fresh = job(true);

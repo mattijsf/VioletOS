@@ -1,5 +1,6 @@
 //! UI boundary for online Maps. A view is a foreground request. Its
-//! source publishes cumulative previews before the completed ground.
+//! source publishes ground first, followed by street names and places.
+mod layers;
 mod plan;
 mod source;
 mod worker;
@@ -9,7 +10,9 @@ use super::{
     ground::{Ground, Tones},
     tiles::Cache,
     vector::{self, Tile},
+    world::Site,
 };
+pub use layers::Budget;
 use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
@@ -61,6 +64,8 @@ pub struct Frame {
 }
 pub enum Update {
     Base(Frame),
+    Streets(Ground),
+    Pins(Vec<Site>),
 }
 
 #[derive(Default)]
@@ -69,6 +74,8 @@ pub struct Online {
     view: Option<View>,
     refresh: Option<Instant>,
     permission: Option<bool>,
+    deferred: Option<Update>,
+    pub streets: Ground,
     issue: Option<Issue>,
     pub waiting: bool,
     pub showing: bool,
@@ -153,6 +160,7 @@ impl Online {
         }
         self.refresh = None;
         self.view = Some(view.clone());
+        self.deferred = None;
         self.submit(Job {
             reuse,
             view: View { tiles, ..view },
@@ -160,23 +168,36 @@ impl Online {
             tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
         });
     }
-    pub fn poll(&mut self) -> Option<Frame> {
-        let frame = match self.worker.as_mut()?.poll() {
-            Ok(Update::Base(f)) => f,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.waiting = false;
-                self.worker = None;
-                self.refresh = Some(Instant::now() + Duration::from_secs(60));
-                self.issue = Some(Issue::Worker);
+    pub fn poll(&mut self, budget: Budget) -> Option<Update> {
+        let allow_overlays = budget != Budget::Paused;
+        let update = if self.deferred.is_some() {
+            if !allow_overlays {
                 return None;
             }
+            self.deferred.take()?
+        } else {
+            match self.worker.as_mut()?.poll(budget) {
+                Ok(update) => update,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.waiting = false;
+                    self.worker = None;
+                    self.refresh = Some(Instant::now() + Duration::from_secs(60));
+                    self.issue = Some(Issue::Worker);
+                    return None;
+                }
+            }
         };
-        self.waiting = frame.preview;
-        if !frame.preview {
-            self.issue = frame.issue;
-            self.refresh = frame.refresh;
+        if let Update::Base(f) = &update {
+            if !f.preview {
+                self.issue = f.issue;
+                self.refresh = f.refresh;
+            }
+        } else if !allow_overlays {
+            self.deferred = Some(update);
+            return None;
         }
-        Some(frame)
+        self.waiting = !matches!(update, Update::Pins(_));
+        Some(update)
     }
 }

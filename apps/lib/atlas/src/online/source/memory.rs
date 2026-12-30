@@ -2,8 +2,9 @@
 //! for overview and detail separately and decode annotations on demand.
 use crate::{
     ground::Ground,
+    online::{layers, Update, View},
     vector::{self, Tile},
-    world::Scene,
+    world::{Scene, Site},
 };
 use std::sync::Arc;
 use violet::location::Point;
@@ -51,6 +52,7 @@ fn cost(g: &Ground) -> usize {
         &g.land,
         &g.roads,
         &g.buildings,
+        &g.labels,
         &g.water,
         &g.streams,
         &g.rail,
@@ -65,9 +67,23 @@ fn cost(g: &Ground) -> usize {
     })
     .sum()
 }
+struct Annotations {
+    streets: layers::Layer<Ground>,
+    pins: layers::Layer<Vec<Site>>,
+}
+impl Default for Annotations {
+    fn default() -> Self {
+        Self {
+            streets: layers::Layer::new(2 << 20),
+            pins: layers::Layer::new(1 << 20),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::online) struct Memory {
     pub(super) decoder: vector::Decoder,
+    layers: Annotations,
     pub(super) key: Option<(Point, String)>,
     pub(super) parts: Vec<Part>,
     // Most recently visible at the back. Never shared across map revisions.
@@ -132,6 +148,101 @@ impl Memory {
             .is_none_or(|(_, _, size)| bytes.fits(overview, *size))
     }
 
+    // Annotation work starts only after the last base update has been sent.
+    // Keep it interruptible between tiles, and never annotate parent tiles.
+    pub(in crate::online) fn annotations(
+        &mut self,
+        view: &View,
+        current: impl Fn() -> bool,
+        permit: impl Fn() -> bool,
+        mut send: impl FnMut(Update),
+    ) {
+        let parts = &self.parts;
+        let decoder = &mut self.decoder;
+        let detail = || {
+            view.tiles
+                .iter()
+                .filter_map(|t| parts.iter().find(|p| p.tile == *t))
+        };
+        let mut streets = Ground::default();
+        let mut left = 2 << 20;
+        for part in detail() {
+            if !current() {
+                return;
+            }
+            if part.overlays.streets.is_empty() {
+                continue;
+            }
+            if let Some((piece, bytes)) = self.layers.streets.get(part.tile, || {
+                if !permit() {
+                    return None;
+                }
+                let scene = decoder.decode(part.tile, &part.overlays.streets)?;
+                let piece = Ground::of(&scene, view.origin);
+                decoder.recycle(scene);
+                let bytes = cost(&piece) + std::mem::size_of::<Ground>();
+                Some((piece, bytes))
+            }) {
+                if bytes > left {
+                    break;
+                }
+                left -= bytes;
+                streets.parts.push((part.tile.bounds(view.origin), piece));
+            }
+        }
+        if !current() {
+            return;
+        }
+        send(Update::Streets(streets));
+        let mut places = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for part in detail() {
+            if !current() {
+                return;
+            }
+            if part.overlays.pins.is_empty() {
+                continue;
+            }
+            if let Some((pins, _)) = self.layers.pins.get(part.tile, || {
+                if !permit() {
+                    return None;
+                }
+                let mut scene = decoder.decode(part.tile, &part.overlays.pins)?;
+                // This cache is scoped to the projection and source revision.
+                // Project and identify places once, before publishing a snapshot.
+                let pins: Vec<_> = scene
+                    .places
+                    .drain(..)
+                    .map(|p| Site::new(p, view.origin))
+                    .collect();
+                decoder.recycle(scene);
+                let bytes = pins.capacity() * std::mem::size_of::<Site>()
+                    + pins
+                        .iter()
+                        .map(|p| {
+                            p.id.capacity() + p.place.kind.capacity() + p.place.name.capacity()
+                        })
+                        .sum::<usize>();
+                Some((pins, bytes))
+            }) {
+                for p in pins.iter() {
+                    if seen.insert(p.id.clone()) {
+                        places.push(p.clone());
+                    }
+                    if places.len() == 1024 {
+                        break;
+                    }
+                }
+            }
+            if places.len() == 1024 {
+                break;
+            }
+        }
+        if current() {
+            send(Update::Pins(places));
+        }
+    }
+
     pub(super) fn admit(
         &mut self,
         tile: Tile,
@@ -142,7 +253,7 @@ impl Memory {
         bytes: &mut Usage,
     ) -> bool {
         let (scene, mut overlays) = decoded;
-        let mut piece = Ground::of(&scene, origin);
+        let mut piece = measure!(GEOMETRY, Ground::of(&scene, origin));
         self.decoder.recycle(scene);
         if coarse {
             overlays = vector::Overlays::default();
@@ -156,6 +267,7 @@ impl Memory {
             &mut piece.rail,
             &mut piece.buildings,
             &mut piece.streams,
+            &mut piece.labels,
         ] {
             features.shrink_to_fit();
         }
@@ -178,6 +290,10 @@ impl Memory {
         }
         bytes.charge(coarse, cost);
         self.trim(*bytes);
+        if !coarse {
+            self.layers.streets.forget(tile);
+            self.layers.pins.forget(tile);
+        }
         self.parts.push(Part {
             coarse,
             tile,
@@ -194,6 +310,70 @@ impl Memory {
 mod tests {
     use super::*;
     use crate::online::DAM;
+    #[test]
+    #[ignore = "optional local OpenFreeMap sample"]
+    fn dam_sample_reuses_both_layers_after_panning_back() {
+        let mut mem = Memory::default();
+        let tile = Tile(14, 8415, 5384);
+        let view = View {
+            corridor: None,
+            origin: DAM,
+            tiles: vec![tile],
+            net: false,
+            style: 0,
+        };
+        let data = std::fs::read(format!(
+            "{}/8415-5384.pbf",
+            std::env::var("ATLAS_SAMPLE").unwrap()
+        ))
+        .unwrap();
+        let (scene, overlays) = mem.decoder.base(tile, &data).unwrap();
+        mem.decoder.recycle(scene);
+        mem.parts.push(Part {
+            coarse: false,
+            tile,
+            ground: Arc::new(Ground::default()),
+            overlays,
+            cost: data.len(),
+        });
+        let read = |mem: &mut Memory| {
+            let mut labels = None;
+            let mut ids = Vec::new();
+            mem.annotations(
+                &view,
+                || true,
+                || true,
+                |update| match update {
+                    Update::Streets(g) => labels = Some(g.parts[0].1.clone()),
+                    Update::Pins(p) => {
+                        for site in p {
+                            assert_eq!(
+                                (site.x, site.y),
+                                crate::world::offset(view.origin, site.place.point)
+                            );
+                            assert_eq!(site.id, site.place.id());
+                            ids.push(site.id);
+                        }
+                    }
+                    _ => panic!("unexpected base update"),
+                },
+            );
+            (labels.unwrap(), ids)
+        };
+        let (first, ids) = read(&mut mem);
+        assert!(!first.labels.is_empty() && !ids.is_empty());
+        mem.select(&[Tile(11, 1052, 673)], &[]);
+        mem.select(&view.tiles, &[]);
+        let (again, returned) = read(&mut mem);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(ids, returned);
+        assert!(mem
+            .layers
+            .pins
+            .get(tile, || panic!("pins decoded again"))
+            .is_some());
+    }
+
     #[test]
     fn backtracking_promotes_recent_geometry_within_both_budgets() {
         let mut mem = Memory::default();
