@@ -1,12 +1,14 @@
 //! Foreground fallback for a view outside the installed maps. Only the
 //! current view survives a pan. Only the worker touches private storage.
+mod plan;
 mod source;
 use super::{
     camera::Camera,
-    ground::Ground,
+    ground::{Ground, Tones},
+    tiles::Cache,
     vector::{self, Tile},
 };
-use source::{Interest, Source};
+use source::{Interest, Memory, Source};
 use std::{
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
@@ -31,16 +33,41 @@ enum Issue {
     Worker,
 }
 
+#[derive(PartialEq, Clone)]
+struct View {
+    corridor: Option<Camera>,
+    origin: Point,
+    tiles: Vec<Tile>,
+    net: bool,
+    style: usize,
+}
+#[derive(Clone)]
+struct Job {
+    reuse: bool,
+    view: View,
+    cam: Camera,
+    tones: Tones,
+}
+pub struct Frame {
+    pub ground: Arc<Ground>,
+    pub cache: Option<Box<Cache>>,
+
+    issue: Option<Issue>,
+    refresh: Option<Instant>,
+    pub(super) preview: bool,
+    complete: bool,
+}
 struct Pending {
     net: bool,
     active: Option<Arc<()>>,
-    reply: mpsc::Receiver<(Source, Option<Ground>)>,
+    reply: mpsc::Receiver<(Source, Memory, Option<Frame>)>,
 }
 
 #[derive(Default)]
 pub struct Online {
     interest: Arc<Mutex<Interest>>,
     source: Option<Source>,
+    memory: Memory,
     view: Vec<Tile>,
     pending: Option<Pending>,
     pub status: &'static str,
@@ -62,7 +89,13 @@ impl Online {
 
     /// One worker at a time. If the camera moved, ignore its old view but
     /// retain any overlapping geometry. Dropping Maps stops further requests.
-    pub fn update(&mut self, origin: Point, cam: Camera, now: Instant) -> Option<Ground> {
+    pub fn update(
+        &mut self,
+        origin: Point,
+        cam: Camera,
+        style: usize,
+        now: Instant,
+    ) -> Option<Arc<Ground>> {
         if self.retry.is_some_and(|at| now < at) {
             return None;
         }
@@ -79,7 +112,8 @@ impl Online {
             let result = match job.reply.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => None,
-                Ok((source, data)) => {
+                Ok((source, memory, data)) => {
+                    self.memory = memory;
                     self.source = Some(source);
                     data
                 }
@@ -88,18 +122,21 @@ impl Online {
             if !current {
                 self.view.clear();
             } else if tiles == self.view {
-                if result.is_some() {
+                if result.as_ref().is_some_and(|f| !f.ground.is_empty()) {
                     self.status = "";
                 } else if !net {
                     self.status = "No saved map here";
-                } else if self.source.as_ref().is_some_and(Source::exhausted) {
+                } else if result
+                    .as_ref()
+                    .is_some_and(|f| f.issue == Some(Issue::SessionLimit))
+                {
                     self.status = "Map data limit reached";
                 } else {
                     self.status = "Online map unavailable";
                     self.retry = Some(now + Duration::from_secs(30));
                     self.view.clear();
                 }
-                return result;
+                return result.filter(|f| !f.ground.is_empty()).map(|f| f.ground);
             }
         }
         if tiles.is_empty() {
@@ -124,14 +161,35 @@ impl Online {
         let client = Arc::downgrade(&active);
         self.view = tiles.clone();
         let interest = self.interest.clone();
-        interest.lock().unwrap().set(tiles.clone());
+        let mut wanted = tiles.clone();
+        wanted.extend(plan::supporting(&tiles, cam.z, None, origin));
+        interest.lock().unwrap().set(wanted);
         let source = self.source.take();
+        let mut memory = std::mem::take(&mut self.memory);
+        let job = Job {
+            reuse: true,
+            view: View {
+                origin,
+                tiles,
+                style,
+                net,
+                corridor: None,
+            },
+            cam,
+            tones: Tones::drawn(super::sheets::STYLES[style].sheet.as_ref()),
+        };
         if std::thread::Builder::new()
             .name("online maps".into())
             .spawn(move || {
-                let mut source = source.unwrap_or_else(|| Source::open(interest));
-                let data = source.load(origin, &tiles, net, || client.upgrade().is_some());
-                let _ = send.send((source, data));
+                let mut source = source.unwrap_or_else(|| Source::open(interest.clone()));
+                let data = memory.stream(
+                    &mut source,
+                    job,
+                    &|| client.upgrade().is_some(),
+                    &|tile| interest.lock().unwrap().tiles.contains(&tile),
+                    &mut |_| {},
+                );
+                let _ = send.send((source, memory, data));
             })
             .is_ok()
         {

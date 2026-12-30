@@ -646,8 +646,8 @@ impl Maps {
         {
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
                 let before = online.status;
-                if let Some(ground) = online.update(origin, cam, now) {
-                    self.ground = Arc::new(ground);
+                if let Some(ground) = online.update(origin, cam, self.style, now) {
+                    self.ground = ground;
                     self.tiles = None;
                     moving = true;
                 }

@@ -79,3 +79,18 @@ the user pans back. It records sizes to avoid decoding a tile again
 when it cannot fit. A separate 4 MiB allowance for overview geometry
 keeps coarse tiles from displacing street detail. These limits exclude
 the display, network buffers and other live snapshots.
+
+## Choosing the next tile
+
+The planner receives the visible coordinates, scale and available
+coverage. It orders retained geometry, saved tiles and network work.
+At street scale the centre detail takes priority. At wider scales an
+overview can fill gaps between detailed tiles. Coarse geometry is always
+placed underneath detail, even if it arrives later.
+
+The source tries valid saved coverage before a fresh metadata lookup.
+An incomplete live result can fall back to a single saved edition only
+when it covers more of the view. A failed view gets a retry deadline
+that respects the provider's backoff across subsequent pans. Optional
+counters separate planning, disk reads, network waits and decoding
+without logging tile coordinates.

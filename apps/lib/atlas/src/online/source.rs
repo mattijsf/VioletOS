@@ -2,23 +2,27 @@
 //! cache files and the decoder. A view always uses one coherent edition.
 mod downloads;
 mod memory;
-use memory::Memory;
 #[cfg(test)]
 mod tests;
 
-use super::Issue;
+use super::{
+    plan::{self, supporting},
+    Frame, Issue, Job, View,
+};
 use crate::{
     ground::Ground,
     saved::{now, Store, BODY},
-    vector::{self, Tile},
+    tiles::Cache,
+    vector::Tile,
 };
 pub(super) use downloads::Interest;
 use downloads::{Downloads, Work};
+pub(super) use memory::Memory;
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use violet::{http, location::Point};
+use violet::http;
 
 const BASE: &str = "https://tiles.openfreemap.org/planet";
 const CAP: usize = 32 << 20;
@@ -73,7 +77,6 @@ fn download(w: &Work) -> std::io::Result<http::Response> {
     )
 }
 pub(super) struct Source {
-    memory: Memory,
     downloads: Option<Downloads>,
     fetch: Fetch,
     store: Store,
@@ -85,7 +88,6 @@ pub(super) struct Source {
 impl Source {
     pub(super) fn open(interest: Arc<Mutex<Interest>>) -> Self {
         Self {
-            memory: Memory::default(),
             downloads: Downloads::start(interest, download),
             fetch: https,
             store: Store::open("/data".into()),
@@ -102,6 +104,21 @@ impl Source {
         }
         self.issue = Some(Issue::Unavailable);
         true
+    }
+
+    // A view requested during backoff still needs a retry when it stops
+    // moving. Keep successful views for an hour. Respect longer Retry-After.
+    fn refresh(&self, now: Instant, complete: bool) -> Instant {
+        if !complete && self.retry > now {
+            return self.retry;
+        }
+        let delay = match (complete, self.issue) {
+            (false, None | Some(Issue::Unavailable | Issue::Unsupported | Issue::InvalidData)) => {
+                60
+            }
+            _ => 3600,
+        };
+        now + Duration::from_secs(delay)
     }
 
     fn get(&mut self, url: &str, limit: usize) -> Option<http::Response> {
@@ -175,7 +192,10 @@ impl Source {
                 .copied()
                 .filter(|t| *t == tile || (eligible(t) && !self.store.contains(*t, Some(r))))
                 .collect();
-            let Some((work, reply)) = pool.next(&candidates, r, &mut self.used, current) else {
+            let Some((work, reply)) = measure!(
+                WAIT_DOWNLOAD,
+                pool.next(&candidates, r, &mut self.used, current)
+            ) else {
                 if !current() {
                     return None;
                 }
@@ -192,77 +212,225 @@ impl Source {
     }
 }
 
-impl Source {
-    pub(super) fn exhausted(&self) -> bool {
-        self.used >= CAP
+impl Memory {
+    #[cfg(test)]
+    fn load(&mut self, source: &mut Source, job: Job, current: impl Fn() -> bool) -> Option<Frame> {
+        self.stream(source, job, &current, &|_| false, &mut |_| {})
     }
 
-    pub(super) fn load(
+    pub(super) fn stream(
         &mut self,
-        origin: Point,
-        tiles: &[Tile],
-        net: bool,
-        current: impl Fn() -> bool,
-    ) -> Option<Ground> {
-        let cached = self.store.best(tiles);
-        let covered = cached
-            .as_deref()
-            .is_some_and(|r| tiles.iter().all(|t| self.store.contains(*t, Some(r))));
-        let live = if net && !covered {
-            self.version()
+        source: &mut Source,
+        mut job: Job,
+        current: &dyn Fn() -> bool,
+        wanted: &dyn Fn(Tile) -> bool,
+        preview: &mut dyn FnMut(Frame),
+    ) -> Option<Frame> {
+        // A fresh worker has no provider metadata yet. Show valid local
+        // coverage first, even when the network is allowed but slow.
+        if current()
+            && job.view.net
+            && self.key.is_none()
+            && source.revision.is_none()
+            && source.store.best(&job.view.tiles).is_some()
+        {
+            let mut saved = job.clone();
+            saved.view.net = false;
+            let mut frame = self.stream(source, saved, current, wanted, preview)?;
+            if frame.complete {
+                frame.refresh = Some(source.refresh(Instant::now(), true));
+                return Some(frame);
+            }
+            if current() && !frame.ground.is_empty() {
+                frame.preview = true;
+                preview(frame);
+            }
+        }
+        let View {
+            origin, tiles, net, ..
+        } = job.view;
+        source.issue = None;
+        if !current() {
+            return None;
+        }
+        let mut rev = if net && !tiles.is_empty() {
+            source.version()
         } else {
             None
         };
-        let rev = live.as_ref().or(cached.as_ref())?;
+        let fetching = net && rev.is_some();
+        if !fetching {
+            rev = source.store.best(&tiles);
+        }
         if self
-            .memory
             .key
             .as_ref()
-            .is_some_and(|(o, r)| *o != origin || r != rev)
+            .is_some_and(|(o, r)| *o != origin || Some(r) != rev.as_ref())
         {
-            self.memory = Memory::default();
+            *self = Self::default();
         }
-        let mut bytes = self.memory.select(tiles, &[]);
-        let mut queue = Vec::new();
-        for &tile in tiles {
+        let mut parents = supporting(&tiles, job.cam.z, job.view.corridor, origin);
+        let mut bytes = self.select(&tiles, &parents);
+        parents.sort_by_key(|t| !self.parts.iter().any(|p| p.tile == *t));
+        let new_area = !parents.is_empty() && !self.parts.iter().any(|p| tiles.contains(&p.tile));
+        let mut ground = Ground::default();
+
+        let mut complete = 0;
+        // Only the first view needs a synchronous opening raster. Nearby
+        // pans can feed the existing painter while it shows the overview.
+        let mut previewed = job.reuse;
+        let (mut queue, retained) = measure!(
+            PLAN,
+            plan::schedule(
+                &tiles,
+                &parents,
+                job.cam.z,
+                source.downloads.is_some(),
+                |t| self.parts.iter().any(|p| p.tile == *t),
+                |t| source.store.contains(*t, None),
+                |t| source.store.contains(*t, rev.as_deref()),
+            )
+        );
+        count!(MEMORY_HIT, retained as u64);
+        for index in 0..queue.len() {
+            let mut tile = queue[index];
             if !current() {
                 return None;
             }
-            if self.memory.parts.iter().any(|p| p.tile == tile)
-                || !self.memory.fits(tile, bytes, false)
-            {
-                continue;
+            if !self.parts.iter().any(|p| p.tile == tile) {
+                // Only a known size from this revision can veto a decode.
+                if !self.fits(tile, bytes, parents.contains(&tile)) {
+                    source.issue = Some(Issue::DetailLimit);
+                    continue;
+                }
+                let saved = measure!(DISK, source.store.read(tile, rev.as_deref())).and_then(
+                    |(data, r)| {
+                        let scene = measure!(DECODE, self.decoder.base(tile, data))?;
+                        count!(DISK_HIT, 1);
+                        rev = Some(r);
+                        Some(scene)
+                    },
+                );
+                let (scene, overlays) = if let Some(scene) = saved {
+                    scene
+                } else if fetching {
+                    if !current() {
+                        return None;
+                    }
+                    let r = rev.as_deref()?;
+                    let response = source.request(&mut queue[index..], r, current, |t| {
+                        !self.parts.iter().any(|p| p.tile == *t)
+                            && self.fits(*t, bytes, parents.contains(t))
+                    });
+                    let Some(response) = response else { continue };
+                    tile = queue[index];
+                    // A change of viewport invalidates a frame, but a response
+                    // still in the latest view can be reused. Cancel clears
+                    // the wanted set before advancing the generation.
+                    if !current() && !wanted(tile) {
+                        return None;
+                    }
+                    let Some(scene) = measure!(DECODE, self.decoder.base(tile, &response.body))
+                    else {
+                        source.issue = Some(Issue::InvalidData);
+                        continue;
+                    };
+                    if let Some(until) = expiry(&response) {
+                        if source.store.put(tile, r, until, &response.body).is_err() {
+                            source.issue = Some(Issue::Storage)
+                        }
+                    }
+                    scene
+                } else {
+                    continue;
+                };
+                if !self.admit(
+                    tile,
+                    parents.contains(&tile),
+                    origin,
+                    rev.as_deref()?,
+                    (scene, overlays),
+                    &mut bytes,
+                ) {
+                    source.issue = Some(Issue::DetailLimit);
+                    continue;
+                }
             }
-            if let Some(decoded) = self
+            let coarse = parents.contains(&tile);
+            let part = self.parts.iter().find(|p| p.tile == tile)?;
+            if !part.ground.is_empty() {
+                let piece = (tile.bounds(origin), part.ground.clone());
+                // A late overview must never obscure a sharper tile.
+                if coarse {
+                    ground.parts.insert(0, piece);
+                } else {
+                    ground.parts.push(piece);
+                }
+            }
+            if !coarse {
+                complete += 1;
+            }
+            if index + 1 < queue.len()
+                && !ground.parts.is_empty()
+                && (new_area || (!coarse && complete >= retained))
+                && current()
+            {
+                let base = Arc::new(Ground {
+                    parts: ground.parts.clone(),
+                    ..Ground::default()
+                });
+                let cam = job.cam;
+                let cache = if previewed {
+                    None
+                } else {
+                    Cache::new(&base, &job.tones, &cam, (cam.x, cam.y, 4000. / cam.z))
+                };
+                if previewed || cache.is_some() {
+                    preview(Frame {
+                        ground: base,
+                        cache: cache.map(Box::new),
+                        issue: None,
+                        refresh: None,
+                        preview: true,
+                        complete: false,
+                    });
+                    previewed = true;
+                }
+            }
+        }
+        if !current() {
+            return None;
+        }
+        if fetching
+            && complete < tiles.len()
+            && source
                 .store
-                .read(tile, Some(rev))
-                .and_then(|(data, _)| self.memory.decoder.base(tile, data))
-            {
-                self.memory
-                    .admit(tile, false, origin, rev, decoded, &mut bytes);
-            } else if live.is_some() {
-                queue.push(tile);
-            }
+                .better_than(&tiles, complete)
+                .is_some_and(|r| Some(&r) != rev.as_ref())
+        {
+            let retry = source.refresh(Instant::now(), false);
+            job.view.tiles = tiles;
+            let mut saved = job;
+            saved.view.net = false;
+            let mut f = self.stream(source, saved, current, wanted, preview)?;
+            f.refresh = Some(retry);
+            return Some(f);
         }
-        while current() && !queue.is_empty() {
-            let response = self.request(&mut queue, rev, &current, |_| true);
-            let tile = queue.remove(0);
-            let Some(response) = response else { continue };
-            let Some(decoded) = self.memory.decoder.base(tile, &response.body) else {
-                continue;
-            };
-            if let Some(until) = expiry(&response) {
-                let _ = self.store.put(tile, rev, until, &response.body);
-            }
-            self.memory
-                .admit(tile, false, origin, rev, decoded, &mut bytes);
-        }
-        let mut ground = Ground::default();
-        for part in &self.memory.parts {
-            ground
-                .parts
-                .push((part.tile.bounds(origin), part.ground.clone()));
-        }
-        (current() && !ground.parts.is_empty()).then_some(ground)
+        let ground = Arc::new(ground);
+        let cam = job.cam;
+        let cache = if previewed || ground.is_empty() {
+            None
+        } else {
+            Cache::new(&ground, &job.tones, &cam, (cam.x, cam.y, 4000. / cam.z))
+        };
+        let complete = complete == tiles.len();
+        Some(Frame {
+            ground,
+            cache: cache.map(Box::new),
+            issue: source.issue,
+            refresh: net.then(|| source.refresh(Instant::now(), complete)),
+            preview: false,
+            complete,
+        })
     }
 }

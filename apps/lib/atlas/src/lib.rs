@@ -1,4 +1,6 @@
 //! Maps and Compass share Lastbook's spatial database and one permission-controlled GPS source.
+#[macro_use]
+mod perf;
 mod archive;
 mod camera;
 mod compass;

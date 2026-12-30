@@ -17,6 +17,7 @@ impl Interest {
     pub(in crate::online) fn set(&mut self, tiles: Vec<Tile>) {
         for (tile, token) in &self.running {
             if !tiles.contains(tile) {
+                count!(CANCEL, 1);
                 token.cancel();
             }
         }
