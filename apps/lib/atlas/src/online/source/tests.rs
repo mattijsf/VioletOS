@@ -37,7 +37,7 @@ fn offline_reopen_uses_saved_geometry_without_requesting_metadata() {
     let dir = std::env::temp_dir().join(format!("atlas-saved-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let open = || Source {
-        pieces: vec![],
+        memory: Memory::default(),
         downloads: None,
         fetch: fixture,
         store: Store::open(dir.clone()),

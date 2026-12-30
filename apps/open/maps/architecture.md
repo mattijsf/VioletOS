@@ -63,3 +63,19 @@ overhead and retries. The first completed tile advances the queue even on error.
 Only the provider code understands TileJSON, cache headers, response
 codes and retry deadlines. The download pool knows which responses
 are still useful and how much space they can take.
+
+## Retaining decoded geometry
+
+Atlas keeps three kinds of data with different lifetimes. Compressed
+tiles can survive a restart. Projected vectors can survive a pan. Pixels
+are specific to a style and scale. The source keys projected geometry by
+origin and provider revision, so changing either discards the old frame
+of reference.
+
+The visible detail set can use 8 MiB of the 12 MiB detail allowance.
+Those estimates include feature buffers and the encoded street and
+place records left for later. The source promotes recent tiles when
+the user pans back. It records sizes to avoid decoding a tile again
+when it cannot fit. A separate 4 MiB allowance for overview geometry
+keeps coarse tiles from displacing street detail. These limits exclude
+the display, network buffers and other live snapshots.

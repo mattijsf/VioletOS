@@ -1,6 +1,8 @@
 //! OpenFreeMap session. Only the source thread touches provider metadata,
 //! cache files and the decoder. A view always uses one coherent edition.
 mod downloads;
+mod memory;
+use memory::Memory;
 #[cfg(test)]
 mod tests;
 
@@ -71,7 +73,7 @@ fn download(w: &Work) -> std::io::Result<http::Response> {
     )
 }
 pub(super) struct Source {
-    pieces: Vec<(Tile, Arc<Ground>)>,
+    memory: Memory,
     downloads: Option<Downloads>,
     fetch: Fetch,
     store: Store,
@@ -83,7 +85,7 @@ pub(super) struct Source {
 impl Source {
     pub(super) fn open(interest: Arc<Mutex<Interest>>) -> Self {
         Self {
-            pieces: vec![],
+            memory: Memory::default(),
             downloads: Downloads::start(interest, download),
             fetch: https,
             store: Store::open("/data".into()),
@@ -206,33 +208,38 @@ impl Source {
         let covered = cached
             .as_deref()
             .is_some_and(|r| tiles.iter().all(|t| self.store.contains(*t, Some(r))));
-        let prior = self.revision.as_ref().map(|(r, _)| r.clone());
         let live = if net && !covered {
             self.version()
         } else {
             None
         };
         let rev = live.as_ref().or(cached.as_ref())?;
-        if prior.as_ref() != Some(rev) || live.is_none() {
-            self.pieces.clear();
+        if self
+            .memory
+            .key
+            .as_ref()
+            .is_some_and(|(o, r)| *o != origin || r != rev)
+        {
+            self.memory = Memory::default();
         }
-        self.pieces.retain(|(tile, _)| tiles.contains(tile));
-        let mut ground = Ground::default();
+        let mut bytes = self.memory.select(tiles, &[]);
         let mut queue = Vec::new();
         for &tile in tiles {
             if !current() {
                 return None;
             }
-            if let Some((_, piece)) = self.pieces.iter().find(|(t, _)| *t == tile) {
-                ground.parts.push((tile.bounds(origin), piece.clone()));
-            } else if let Some(scene) = self
+            if self.memory.parts.iter().any(|p| p.tile == tile)
+                || !self.memory.fits(tile, bytes, false)
+            {
+                continue;
+            }
+            if let Some(decoded) = self
                 .store
                 .read(tile, Some(rev))
-                .and_then(|(data, _)| vector::decode(tile, data))
+                .and_then(|(data, _)| self.memory.decoder.base(tile, data))
             {
-                let piece = Arc::new(Ground::of(&scene, origin));
-                self.pieces.push((tile, piece.clone()));
-                ground.parts.push((tile.bounds(origin), piece));
+                self.memory
+                    .admit(tile, false, origin, rev, decoded, &mut bytes);
             } else if live.is_some() {
                 queue.push(tile);
             }
@@ -241,15 +248,20 @@ impl Source {
             let response = self.request(&mut queue, rev, &current, |_| true);
             let tile = queue.remove(0);
             let Some(response) = response else { continue };
-            let Some(scene) = vector::decode(tile, &response.body) else {
+            let Some(decoded) = self.memory.decoder.base(tile, &response.body) else {
                 continue;
             };
             if let Some(until) = expiry(&response) {
                 let _ = self.store.put(tile, rev, until, &response.body);
             }
-            let piece = Arc::new(Ground::of(&scene, origin));
-            self.pieces.push((tile, piece.clone()));
-            ground.parts.push((tile.bounds(origin), piece));
+            self.memory
+                .admit(tile, false, origin, rev, decoded, &mut bytes);
+        }
+        let mut ground = Ground::default();
+        for part in &self.memory.parts {
+            ground
+                .parts
+                .push((part.tile.bounds(origin), part.ground.clone()));
         }
         (current() && !ground.parts.is_empty()).then_some(ground)
     }
