@@ -155,3 +155,20 @@ frame, so a delayed frame cannot skip the whole transition.
 A small blend helper keeps the old value, new value and progress. Street
 names track their own visibility. A future layer can use the same helper
 without depending on the grouping code or asking for another tile.
+
+## Ownership of raster buffers
+
+The UI presents the current grid and returns retired cells to one
+painter thread. That thread owns spare canvases and scratch masks. A
+reused cell is completely repainted before it can return to the display.
+A larger overview has its own storage so it cannot be mistaken for a
+regular cell.
+
+The painter accounts for cells still visible or in use before starting
+a replacement job. A rejected job is reconsidered against the latest
+camera. After motion stops the painter trims spare buffers gradually.
+The input path never has to drain the whole spare list.
+
+The frame loop reports elapsed time after presentation. That lets the
+painter yield between pieces of work on a shared core. Profiling builds
+also count allocations, reuse and time spent retiring buffers.

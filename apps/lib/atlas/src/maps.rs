@@ -731,7 +731,8 @@ impl Maps {
     pub fn advance(&mut self, now: Instant) -> bool {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
-        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
+        let camera = self.online.showing.then(|| self.camera());
+        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now, camera));
         moving |= self.street_fade.animating && self.origin.is_some();
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
@@ -841,6 +842,12 @@ impl Maps {
             self.seen.push(Seen { x, y, members, radius });
         }
         moving
+    }
+
+    pub fn finish_frame(&self, start: Instant, moving: bool) {
+        if let Some(cache) = &self.tiles {
+            cache.finish_frame(start.elapsed(), moving || self.touch.is_some());
+        }
     }
 
     fn still_online(&self) -> bool {
