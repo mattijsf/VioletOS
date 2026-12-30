@@ -187,7 +187,8 @@ pub struct Maps {
     you: (f64, f64),
     catalog: Vec<Atlas>,
     ground: Arc<Ground>,
-    online: Option<Online>,
+    online: Online,
+    outside: bool,
     tiles: Option<Cache>,
     loaded: Option<(f64, f64, f64)>,
     pub sites: Vec<Site>,
@@ -285,7 +286,8 @@ impl Maps {
             you: (0.0, 0.0),
             catalog,
             ground: Arc::default(),
-            online: None,
+            online: Online::default(),
+            outside: false,
             tiles: None,
             loaded: None,
             sites: Vec::new(),
@@ -348,7 +350,8 @@ impl Maps {
             self.look_at(0.0, 0.0, camera::FIRST);
             self.panned = false;
             self.loaded = None;
-            self.online = None;
+            self.online.cancel();
+            self.outside = false;
             self.load();
             return;
         };
@@ -385,7 +388,8 @@ impl Maps {
         self.origin = None;
         self.tiles = None;
         self.ground = Arc::default();
-        self.online = None;
+        self.online.cancel();
+        self.outside = false;
         self.loaded = None;
         self.sites.clear();
         self.names.clear();
@@ -428,21 +432,58 @@ impl Maps {
         let cam = self.camera();
         let Some((ground, reach)) = local_ground(origin, cam, self.loaded, |centre, reach| {
             self.catalog.iter().filter_map(|db| db.around(centre, reach).ok()).find(|scene| !scene.shapes.is_empty())
-        }) else { return };
-        if !ground.is_empty() {
-            self.online = None;
+        }) else {
+            if self.outside { self.request_view(origin, cam); }
+            return;
+        };
+        let was_outside = self.outside;
+        self.outside = ground.is_empty();
+        if self.outside {
+            self.request_view(origin, cam);
+        } else {
+            if self.online.showing || self.online.waiting || was_outside {
+                self.online.cancel();
+                let places = self.catalog.iter().filter_map(|db| db.places(origin, REGION).ok()).find(|p| !p.is_empty()).unwrap_or_default();
+                self.place(places, origin);
+            }
+            self.online.showing = false;
+        }
+        if !self.outside || !self.online.showing {
             self.tiles = None;
             self.ground = ground;
-        } else if self.online.is_none() {
-            self.tiles = None;
-            self.ground = Arc::default();
-            self.online = Some(Online::default());
         }
         self.loaded = Some((cam.x, cam.y, reach));
     }
 
+    fn request_view(&mut self, origin: Point, cam: Camera) {
+        let reuse = self.online.showing && self.tiles.as_ref().is_some_and(|c| c.covers(&cam, self.style));
+        self.online.update(origin, cam, self.style, reuse, None);
+    }
+
+    fn receive_tiles(&mut self) -> bool {
+        let Some(mut frame) = self.online.poll() else { return false };
+        if frame.ground.is_empty() && !self.online.showing {
+            return self.sites.is_empty();
+        }
+        self.online.showing = true;
+        if let Some(mut next) = frame.cache.take() {
+            if let Some(old) = self.tiles.take() {
+                next.reuse(old, &self.ground, &frame.ground);
+            }
+            self.tiles = Some(*next);
+        } else if frame.ground.is_empty() {
+            self.tiles = None;
+        } else if let Some(tiles) = &mut self.tiles {
+            tiles.revise(&frame.ground);
+        }
+        self.ground = frame.ground;
+        true
+    }
+
     pub fn status(&self) -> &'static str {
-        if let Some(online) = &self.online { return online.status; }
+        if self.online.showing { return ""; }
+        if self.online.waiting && self.ground.is_empty() { return "Loading map…"; }
+        if self.outside && self.ground.is_empty() { return self.online.missing(); }
         match self.location {
             Location::Denied => "Location access is off",
             Location::Unavailable => "Location unavailable",
@@ -637,23 +678,18 @@ impl Maps {
                 self.glide = None;
             }
         }
+        // A map drag can accept new ground. While a row or marker is
+        // pressed its index must continue to refer to the same place.
         if self.touch.is_none() {
             self.load();
+            moving |= self.receive_tiles();
+        } else if self.dragging_map() && self.outside {
+            if let Some(origin) = self.origin {
+                self.request_view(origin, self.camera());
+            }
+            moving |= self.receive_tiles();
         }
         let cam = self.camera();
-        if self.touch.is_none() && self.glide.is_none()
-            && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
-        {
-            if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
-                let before = online.status;
-                if let Some(ground) = online.update(origin, cam, self.style, now) {
-                    self.ground = ground;
-                    self.tiles = None;
-                    moving = true;
-                }
-                moving |= online.status != before && self.sites.is_empty();
-            }
-        }
         self.seen.clear();
         // the bar's film plays while a search finds nothing
         let words = (self.picked.is_none() && !self.query.trim().is_empty() && self.results().is_empty()).then(|| self.query.trim().to_string());
@@ -698,10 +734,14 @@ impl Maps {
         moving
     }
 
+    fn dragging_map(&self) -> bool {
+        self.touch.as_ref().is_some_and(|t| t.hold == Hold::Map && t.way >= 6.)
+    }
+
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
         keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake))
-            .chain(self.online.as_ref().and_then(Online::wake)).min()
+            .chain((self.online.waiting && (self.touch.is_none() || self.dragging_map())).then(|| Instant::now() + violet::frame::PERIOD)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -752,19 +792,13 @@ impl Maps {
         square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
         let status = self.status();
         if !status.is_empty() {
-            if self.online.is_some() {
-                let x = layout::MARGIN;
-                let y = TOP + space::S8;
-                let loading = self.online.as_ref().is_some_and(|o| o.loading());
-                let h = if loading { 72. } else { 32. };
-                fp::plate(cv, fp::bounds(x, y, KEY.0 - x - space::S8, h), b.key);
-                self.fonts.label(cv, fp::t().label, status, x + space::S8, y + 6., b.ink_1);
-                if loading {
-                    self.fonts.label(cv, fp::t().label, "OpenFreeMap receives your IP address", x + space::S8, y + 26., b.ink_2);
-                    self.fonts.label(cv, fp::t().label, "and the map area you view.", x + space::S8, y + 46., b.ink_2);
-                }
+            if self.online.requesting() && self.ground.is_empty() {
+                let x = layout::PAD_LG;
+                self.fonts.label(cv, fp::t().body, "Loading from OpenFreeMap…", x, 202., g.ink_2);
+                self.fonts.label(cv, fp::t().label, "OpenFreeMap receives your IP address", x, 230., g.ink_2);
+                self.fonts.label(cv, fp::t().label, "and the map area you view.", x, 250., g.ink_2);
             } else if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
-                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, TOP + space::S8, g.ink_2);
+                self.fonts.label(cv, fp::t().fine, status, layout::MARGIN, TOP + 55., g.ink_2);
             } else {
                 self.fonts.label(cv, fp::t().body, status, layout::PAD_LG, 202.0, g.ink_2);
             }
@@ -917,7 +951,7 @@ impl Maps {
     /// Lay the tiles straight into the app surface. An intermediate map would
     /// copy another 720 × 1520 pixels for every movement on the handset.
     fn lay_ground(&mut self, cv: &mut Canvas, cam: &Camera, tones: &Tones) {
-        if self.tiles.is_none() && !self.ground.is_empty() {
+        if !self.online.showing && self.tiles.is_none() && !self.ground.is_empty() {
             if let Some(region) = self.loaded {
                 self.tiles = Cache::new(&self.ground, tones, cam, region);
             }
@@ -1025,7 +1059,7 @@ impl Maps {
             let label = if len < 1000.0 { format!("{len:.0} m") } else { format!("{} km", len / 1000.0) };
             draw::print_from(cv, &self.fonts, fine, &label, layout::MARGIN, edge - 7.0, tones.ink_1, false);
         }
-        if self.online.is_some() {
+        if self.online.showing {
             let credit = draw::stamp(&self.fonts, fine, "© OpenMapTiles · © OpenStreetMap (ODbL)");
             credit.set(cv, WIDTH - layout::MARGIN - credit.width / 2., edge - credit.base,
                        0., tones.ink_1, Some(tones.land), 1.);

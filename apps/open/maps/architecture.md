@@ -94,3 +94,17 @@ when it covers more of the view. A failed view gets a retry deadline
 that respects the provider's backoff across subsequent pans. Optional
 counters separate planning, disk reads, network waits and decoding
 without logging tile coordinates.
+
+## Publishing a partial view
+
+A pan replaces the pending view in one worker slot. Each view has a
+private reply channel. Dropping the previous receiver frees a blocked
+sender and keeps obsolete frames out of the new view.
+
+Each preview contains useful pieces received so far. The first raster
+must reach the display. Later previews can be skipped if a newer one
+is ready. The final reply carries the next retry or refresh deadline.
+
+A tile that overlaps the previous view can keep its existing pixels.
+The cache repaints the affected area when a new piece changes the
+ground beneath it. Only the worker performs provider and disk I/O.
