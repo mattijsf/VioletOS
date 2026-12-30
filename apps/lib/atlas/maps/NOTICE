@@ -20,7 +20,7 @@ extract. Kronberg.vmap stores its geometry and places as geographically indexed
 blocks with Lastbook's delta-encoded coordinates. The adapted map database is
 available under the same license.
 
-Online vector maps
+Online and cached vector maps
 
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap
 https://openfreemap.org/

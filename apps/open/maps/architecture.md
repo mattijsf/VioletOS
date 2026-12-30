@@ -214,3 +214,21 @@ of the current raster. It cannot change search results, pins or the active
 view. A turn drops the old prediction. An incompatible source revision
 cannot extend the grid. The last complete overview stays available until
 a suitable replacement is ready.
+
+## Fitting work between frames
+
+The UI measures the frame through presentation, then passes elapsed time
+and pan velocity to the raster cache. The cache uses the nearer edge on
+a diagonal pan, reserves a frame to swap grids and spreads optional work
+over the remaining time. It checks speed again between slices. A newly
+exposed edge or scale change can demand immediate work.
+
+Only the painter yields. The UI can keep drawing the last usable grid,
+and a lost painter falls back to direct drawing. The budget governs spare
+work. It cannot guarantee a frame rate when presentation or scheduling
+alone consumes the available time.
+
+For diagnosis, compare the same camera poses with profiling enabled.
+Separate input and view updates, source waits, vector decoding, raster
+work, labels, points and presentation. A long interval between frames
+alone cannot identify which stage was slow.
