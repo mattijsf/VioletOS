@@ -81,7 +81,7 @@ impl Ground {
             for p in &points {
                 bounds = [bounds[0].min(p.0), bounds[1].min(p.1), bounds[2].max(p.0), bounds[3].max(p.1)];
             }
-            let feature = |class: u8| Feature { class, name: shape.name.clone(), bounds, points: points.clone() };
+            let feature = |class: u8| Feature { class, name: shape.name.clone(), bounds, points };
             match shape.layer.as_str() {
                 "land" | "beach" => {
                     if let Some(class) = land_class(&shape.class) {
@@ -100,7 +100,8 @@ impl Ground {
         ground
     }
     pub fn is_empty(&self) -> bool {
-        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty() && self.buildings.is_empty()
+        self.parts.is_empty() && self.land.is_empty() && self.water.is_empty() && self.roads.is_empty()
+            && self.buildings.is_empty() && self.rail.is_empty() && self.streams.is_empty()
     }
 }
 
@@ -214,7 +215,22 @@ pub fn paint_area(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
 /// `Mask` empties its touched rows after each fill. Keep one on the worker
 /// to avoid allocating a quarter MiB of coverage for every new tile.
 pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones, area: Rect, mask: &mut Mask) {
+    let _ = paint_checked(cv, ground, cam, tones, area, mask, &mut || true);
+}
+
+/// Check only between complete paint passes. The mask is empty at each
+/// checkpoint, so an interrupted worker can immediately reuse its storage.
+pub(super) fn paint_checked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
+    area: Rect, mask: &mut Mask, proceed: &mut impl FnMut() -> bool) -> bool {
     let before = cv.clip();
+    let done = paint_contents(cv, ground, cam, tones, area, mask, proceed);
+    cv.set_clip(before);
+    done
+}
+
+fn paint_contents(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tones,
+    area: Rect, mask: &mut Mask, proceed: &mut impl FnMut() -> bool) -> bool {
+    if !proceed() { return false; }
     cv.set_clip(area);
     cv.fill(area, tones.land);
     // Paint buffered geometry only inside the tile that owns each pixel.
@@ -229,12 +245,11 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
         let start = ground.parts.iter().rposition(|(b,_)| bounds(b) == area).unwrap_or(0);
         for (b, piece) in &ground.parts[start..] {
             let clip = bounds(b);
-            if !clip.is_empty() {
-                paint_masked(cv, piece, cam, tones, clip, mask);
+            if !clip.is_empty() && !paint_checked(cv, piece, cam, tones, clip, mask, proceed) {
+                return false;
             }
         }
-        cv.set_clip(before);
-        return;
+        return true;
     }
     let sheet = tones.sheet;
     let z = cam.z as f32;
@@ -269,6 +284,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     // growing things in steps of grey: fields barely, grass, orchards, parks, woods darkest
     if let Some(areas) = tones.areas {
         for class in 0..LAND.len() as u8 {
+            if !proceed() { return false; }
             let mut any = false;
             for f in ground.land.iter().filter(|f| f.class == class && seen(f)) {
                 lay(mask, f);
@@ -304,6 +320,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
             }
         }
     }
+    if !proceed() { return false; }
     let water: Vec<&Feature> = ground.water.iter().filter(|f| seen(f)).collect();
     for f in &water {
         lay(mask, f);
@@ -317,6 +334,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
             run(cv, f, 1.1, s.water_line, None, true);
         }
     }
+    if !proceed() { return false; }
     let (river, brook, stream_tone) = match sheet {
         Some(s) => (1.4, 0.8, s.water_line),
         None => (3.0, 1.2, tones.sea),
@@ -325,6 +343,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
         let width: f32 = if f.class == 2 { river } else { brook };
         run(cv, f, width * (z / 0.3).clamp(0.7, 2.4), stream_tone, None, false);
     }
+    if !proceed() { return false; }
     if cam.z >= 0.42 {
         if let Some(fill) = tones.building {
             for f in ground.buildings.iter().filter(|f| seen(f)) {
@@ -349,6 +368,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
     if let Some((ink, widths)) = sheet.and_then(|s| s.mono) {
         // single lines in one ink, as wide as their rank
         for rank in least.max(1)..=5 {
+            if !proceed() { return false; }
             let width = widths[rank as usize] * (z / 0.3).clamp(0.8, 1.8);
             for f in ground.roads.iter().filter(|f| f.class == rank && seen(f)) {
                 run(cv, f, width, ink, None, false);
@@ -361,6 +381,7 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
         };
         for edge in [true, false] {
             for rank in least.max(1)..=5 {
+                if !proceed() { return false; }
                 let width = ROAD[rank as usize] * grow;
                 if edge && width < 1.7 {
                     continue;
@@ -372,10 +393,11 @@ pub fn paint_masked(cv: &mut Canvas, ground: &Ground, cam: &Camera, tones: &Tone
             }
         }
     }
+    if !proceed() { return false; }
     for f in ground.rail.iter().filter(|f| seen(f)) {
         run(cv, f, 1.2, tones.rail, Some((6.0, 4.0)), false);
     }
-    cv.set_clip(before);
+    true
 }
 
 /// The ruling of a sheet: lines that rise to the right at 45°, `gap` px apart along a row
@@ -531,9 +553,16 @@ fn shore(cv: &mut Canvas, mask: &mut Mask, water: &[&Feature], device: &impl Fn(
     });
 }
 
+/// Street geometry and place names can arrive independently of the basemap.
+pub struct Names<'a> {
+    pub streets: &'a Ground,
+    pub places: &'a [(Place, f64, f64)],
+}
+
 /// The names of places close by, which give way to what has its room already, and the names
 /// of streets, lying along their longest piece, once each.
-pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place, f64, f64)], cam: &Camera, tones: &Tones, taken: &mut Taken) {
+pub fn names(cv: &mut Canvas, f: &Typography, names: Names<'_>, cam: &Camera, tones: &Tones, taken: &mut Taken, mut opacity: impl FnMut(&str) -> f32) {
+    let Names { streets: ground, places } = names;
     let area = fp::bounds(0.0, camera::TOP, camera::WIDTH, camera::HEIGHT);
     let before = cv.clip();
     cv.set_clip(area.intersect(before));
@@ -597,7 +626,10 @@ pub fn names(cv: &mut Canvas, f: &Typography, ground: &Ground, places: &[(Place,
             }
             named.push(&road.name);
             taken.push([x, y, width, 14.0]);
-            draw::print(cv, f, fine, &road.name, x, y, angle, tones.ink_3, Some(tones.land), 1.0);
+            let alpha = opacity(&road.name);
+            if alpha > 0.0 {
+                draw::print(cv, f, fine, &road.name, x, y, angle, tones.ink_3, Some(tones.land), alpha);
+            }
         }
     }
     cv.set_clip(before);
@@ -709,6 +741,16 @@ mod tests {
         // half a gap east: the lines lie between the old ones
         let half = Ruling::new(5.0, &Camera { x: f64::from(rule.gap) / 2.0 / cam.z, ..cam });
         assert!((0..720).filter(|&x| first[x as usize] > 0.9).all(|x| half.cover(x, 400) == 0.0));
+    }
+
+    #[test]
+    fn rail_and_streams_each_count_as_local_map_coverage() {
+        let mut ground = Ground::default();
+        assert!(ground.is_empty());
+        ground.rail.push(square(1., 1., 1.));
+        assert!(!ground.is_empty());
+        ground.streams.append(&mut ground.rail);
+        assert!(!ground.is_empty());
     }
 
     #[test]

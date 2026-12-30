@@ -138,3 +138,20 @@ polls the reply without waiting. Reacquiring a fix hides the stale dot
 and keeps the browsed area stable. Revocation clears a location-based
 view. Leaving the app drops the reader, so even a late reply cannot
 restore the old position.
+
+## Marker and label transitions
+
+Maps updates the visible groups before drawing. The renderer reads the
+same positions for painting and hit testing. It draws ground, labels,
+points and the location indicator in that order. Each pass receives
+the same camera and the relevant part of the current view.
+
+A source update can reorder or replace the place list. Maps carries
+motion across that change by place ID. Members that stay in a cluster
+guide its new centre while the count changes. Newly visible groups start
+their fade at the visible edge. The opacity step is capped after a slow
+frame, so a delayed frame cannot skip the whole transition.
+
+A small blend helper keeps the old value, new value and progress. Street
+names track their own visibility. A future layer can use the same helper
+without depending on the grouping code or asking for another tile.

@@ -12,9 +12,11 @@ mod interface;
 mod maps;
 mod online;
 mod saved;
-mod vector;
 mod sheets;
+mod street_fade;
+mod transition;
 mod tiles;
+mod vector;
 mod world;
 pub use interface::run;
 
@@ -24,3 +26,5 @@ pub(crate) fn worn() -> std::sync::MutexGuard<'static, ()> {
     static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOOK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+const FADE_TIME: std::time::Duration = std::time::Duration::from_millis(120);
