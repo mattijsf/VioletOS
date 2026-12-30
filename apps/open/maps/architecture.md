@@ -46,3 +46,20 @@ boundary can make a road end in the middle of the screen. A network
 denial still permits reading valid slots. Compass cannot read them.
 These are evictable tiles, so revisiting a place offline can show only
 part of the view.
+
+## Scheduling downloads
+
+The view owns the set of wanted tile coordinates. A pan replaces that
+set. Transfers for tiles shared with the new view can finish. Others
+receive cancellation tokens, including when Maps leaves the foreground.
+The decoder still checks the edition and tile when a response arrives.
+
+Four download lanes share a 32 MiB session budget. The source reserves
+the maximum response size before dispatch, including queued jobs and
+completed responses waiting for decode. Reading a reply releases the
+unused reservation. Carrier billing can also include protocol
+overhead and retries. The first completed tile advances the queue even on error.
+
+Only the provider code understands TileJSON, cache headers, response
+codes and retry deadlines. The download pool knows which responses
+are still useful and how much space they can take.
