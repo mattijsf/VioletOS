@@ -628,17 +628,17 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 ]
             };
             vec![
-                rows(None, vec![(Row::new("Agent").caption("Answers when the power key is held"), Act::None)]),
+                rows(None, vec![(Row::new("Agent").caption("Tap for live voice or hold to talk"), Act::None)]),
                 lit(Some(if trial { "Chat" } else { "Your Mac" }), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
-                        .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
-                            "On · Your paired Agent can take screenshots on request"
+                        .caption(if st.screen_access {
+                            "On · Violet can share screenshots with your AI on request"
                         } else {
-                            "Off · Your paired Agent cannot take screenshots"
+                            "Off · Violet cannot share screenshots"
                         })
                         .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
-                    if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
+                    Act::ScreenAccess(!st.screen_access),
                 )]),
                 // where an ordinary app build goes is one choice for the whole handset
                 rows(Some("Installing"), vec![
@@ -662,7 +662,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Rows {
                     lamps: Vec::new(),
                     label: Some("Summon"),
-                    rows: vec![info("Power key", "hold"), info("Send it away", "swipe up from the foot"), info("Power off", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
+                    rows: vec![info("Live voice", "tap the side key"), info("Push to talk", "hold and release"), info("Sleep", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
                 },
                 Part::Rows {
                     label: Some("Voice animation"),
@@ -791,7 +791,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             if st.battery >= 0 {
                 out.push(Part::Readout { big: Big::Xl, value: st.battery.to_string(), muted: false, unit: "%", caption, bar: Some(st.battery as f32 / 100.0), tag: None });
             }
-            out.push(Part::Note("Press the power key to sleep or wake the screen. Hold it on any screen to open the power sheet."));
+            out.push(Part::Note("With live voice enabled, press twice to sleep. Press once to wake the screen."));
             out.push(rows(None, vec![(Row::new("Power off").icon("power").trail(Trail::Chevron), Act::AskPowerOff)]));
             out
         }
@@ -3771,7 +3771,7 @@ mod tests {
         assert_eq!(*install_label, Some("Installing"));
         assert_eq!(install_rows.len(), 1, "only ordinary app auto-install is exposed; system approval stays intact");
         assert_eq!(install_rows[0].0.label, "Install apps when ready");
-        assert_eq!(install_rows[0].0.trail, Trail::Switch(1.0), "apps on by default until turned off");
+        assert_eq!(install_rows[0].0.trail, Trail::Switch(0.0), "each app waits for a yes until this is turned on");
         assert!(matches!(install_rows[0].1, Act::Switch { key: "agentAutoApps", on: "on", off: "off" }));
         let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[4] else { panic!() };
         assert_eq!(*voice_label, Some("Voice replies"));
@@ -3795,10 +3795,10 @@ mod tests {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
-        assert!(fp::look().is("agentAutoApps", "off"), "turned off");
+        assert!(fp::look().is("agentAutoApps", "on"), "turned on");
         touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
         touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
-        assert!(fp::look().is("agentAutoApps", "on"), "and on again");
+        assert!(fp::look().is("agentAutoApps", "off"), "and off again");
         look::wear(Settings::default());
         for current in [false, true] {
             let access = page(Page::Agent, &Status { screen_pair_ready: true, screen_access: current, ..st.clone() });

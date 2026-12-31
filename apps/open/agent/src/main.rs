@@ -14,6 +14,7 @@ mod bundle_install_agent_tests;
 mod voice_header_test;
 mod code;
 mod builds;
+mod onboarding;
 mod chat;
 mod models;
 #[cfg(test)]
@@ -274,7 +275,7 @@ struct Agent {
     shield_checked: Option<Instant>,
     /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
     speak_mac_replies: bool,
-    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, on unless turned off).
+    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, off until turned on).
     auto_apps: bool,
     /// True while the Mac's current speaking turn originated as a typed Mac message.
     speech_origin_mac: bool,
@@ -312,6 +313,14 @@ struct Agent {
     secret: Option<[u8; 32]>,
     offer: Option<Offer>,
     session: Option<Session>,
+    /// The Mac can go on with a session on a new connection to the relay.
+    resumes: bool,
+    /// The Mac is in the relay's room.
+    peer_up: bool,
+    /// Since when the session has no way to the Mac.
+    apart: Option<Instant>,
+    /// Both are back in the room: since when we wait for the Mac to say what it has.
+    resuming: Option<Instant>,
     relay_up: bool,
     status: String,
     activity: Activity,
@@ -365,10 +374,17 @@ struct Agent {
     muted: bool,
     /// User explicitly started a voice session (from Home, top ear, or Agent orb).
     home_session: bool,
+    mac_hold: violet::voice_hold::Receiver,
+    held_audio: Option<Vec<u8>>,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
     /// When `pending_mic_wake` started waiting for `session` to connect.
     pending_mic_since: Option<Instant>,
+    // A new link waits for the Mac's hello or an acknowledgement. Old Macs
+    // without voice_ack continue using the original fire-and-forget protocol.
+    voice_ack: bool,
+    voice_request: u32,
+    awaiting_voice: Option<Instant>,
     /// Whether this process currently holds a Power CPU wake lock (`wakelock 1`).
     wakelock_held: bool,
     /// When `wakelock 1` was last requested (for renewal before the 10-minute lapse).
@@ -414,7 +430,7 @@ pub(crate) fn test_agent() -> Agent {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: false,
-        auto_apps: true,
+        auto_apps: false,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
         saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
@@ -439,6 +455,10 @@ pub(crate) fn test_agent() -> Agent {
         secret: Some([3; 32]),
         offer: None,
         session: None,
+        resumes: false,
+        peer_up: false,
+        apart: None,
+        resuming: None,
         relay_up: false,
         status: String::new(),
         activity: Activity::Listening,
@@ -482,8 +502,13 @@ pub(crate) fn test_agent() -> Agent {
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
         home_session: false,
+        mac_hold: Default::default(),
+        held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
+        voice_ack: false,
+        voice_request: 0,
+        awaiting_voice: None,
         wakelock_held: false,
         wakelock_at: None,
         wakelock_hook: Box::new(|_| true),
@@ -506,6 +531,11 @@ pub(crate) fn test_agent() -> Agent {
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
+
+/// A session without a way to the Mac ends after this. Losing the relay's Redis takes about 15 s.
+const RESUME_WITHIN: Duration = Duration::from_secs(25);
+/// A Mac back in the room that still has the session answers sooner than this.
+const RESUME_ANSWER: Duration = Duration::from_secs(3);
 
 impl Agent {
     fn shows_chat(&self) -> bool { self.phone.is_some() || self.paired() }
@@ -531,6 +561,8 @@ impl Agent {
         self.shield_polled = None;
         self.offer = None;
         self.relay_up = false;
+        self.met_again();
+        self.peer_up = false;
         self.stop_direct();
         self.using = self.relay.clone();
         match (self.saved.peer, &self.invitation) {
@@ -602,8 +634,19 @@ impl Agent {
     fn send_raw(&self, m: Vec<u8>) {
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m));
-        } else if let Some(l) = &self.link {
-            let _ = l.send(m);
+        } else {
+            self.relay_record(m);
+        }
+    }
+
+    /// Not now: the session keeps what it seals, and it goes when the two meet again.
+    fn held(&self) -> bool {
+        self.session.is_some() && self.resumes && (!self.peer_up || self.resuming.is_some())
+    }
+
+    fn relay_record(&self, m: Vec<u8>) {
+        if !self.held() {
+            self.relay_send(m);
         }
     }
 
@@ -662,15 +705,18 @@ impl Agent {
                     println!("agent: direct path {}: {why}; using the relay", if was_up { "lost" } else { "not found" });
                     if self.session.is_some() {
                         self.send_json(json!({"t": "direct", "down": why}));
-                        self.status = format!("Connected to {} · relay", self.mac_name());
+                        if !self.held() { self.status = format!("Connected to {} · relay", self.mac_name()); }
                     }
                     // Try again later: 30 s, doubling to 10 minutes.
                     self.direct_fails += 1;
                     let wait = 30u64 << self.direct_fails.min(5).saturating_sub(1);
                     self.direct_next = Some(Instant::now() + Duration::from_secs(wait.min(600)));
                 }
+                if self.held() && self.resuming.is_none() {
+                    self.hold();
+                }
                 for m in unsent {
-                    self.relay_send(m);
+                    self.relay_record(m);
                 }
             }
         }
@@ -696,7 +742,7 @@ impl Agent {
         let m = s.seal(&plain);
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m));
-        } else if let Some(l) = &self.link {
+        } else if let Some(l) = self.link.as_ref().filter(|_| !self.held()) {
             let _ = l.send_low(m);
         }
     }
@@ -719,7 +765,7 @@ impl Agent {
         if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
             let _ = d.send(direct::Cmd::Send(m.clone()));
         }
-        self.relay_send(m);
+        self.relay_record(m);
     }
 
     /// No session while the relay is up: offer again every 4 s (a message lost on the way). With one, and a newer
@@ -749,62 +795,131 @@ impl Agent {
                     self.status = format!("Waiting for {}…", self.mac_name());
                 }
             }
-            link::Net::PeerUp => self.offer_hello(),
-            link::Net::PeerDown => {
-                let had_session = self.session.is_some();
-                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
-                let _ = violet::sys("app-api disconnect");
-                self.session = None;
-                self.invalidate_chat_models();
-        self.builds.lost(Instant::now());
-        self.twin.on_disconnected();
-                self.offer = None;
-                self.stop_direct();
-                self.abort_overlay_install();
-                self.abort_bundle_install("connection lost", false);
-                self.overlay_enroll_poll = None;
-                if had_session && (self.home_session || !self.muted || self.speaking) {
-                    self.end_voice_session(false);
+            link::Net::PeerUp => {
+                self.peer_up = true;
+                if self.session.is_some() && self.resumes {
+                    self.ask_to_resume();
                 } else {
-                    self.update_mic();
-                    self.sync_wakelock();
+                    self.offer_hello();
                 }
-                if self.paired() {
-                    self.status = format!("Waiting for {}…", self.mac_name());
-                }
+            }
+            link::Net::PeerDown => {
+                self.peer_up = false;
+                self.lost_the_relay();
             }
             link::Net::Lost(why) => {
                 println!("agent: relay: {why}");
-                let had_session = self.session.is_some();
                 self.relay_up = false;
-                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
-                let _ = violet::sys("app-api disconnect");
-                self.session = None;
-                self.invalidate_chat_models();
-        self.builds.lost(Instant::now());
-        self.twin.on_disconnected();
-                self.offer = None;
-                self.stop_direct();
-                self.abort_overlay_install();
-                self.abort_bundle_install("connection lost", false);
-                self.overlay_enroll_poll = None;
-                if had_session && (self.home_session || !self.muted || self.speaking) {
-                    self.end_voice_session(false);
-                } else {
-                    self.update_mic();
-                    self.sync_wakelock();
-                }
-                self.status = "Reconnecting…".into();
+                self.peer_up = false;
+                self.lost_the_relay();
             }
             link::Net::Message(m) if m.first() == Some(&secure::HELLO) => self.on_hello(&m),
             link::Net::Message(m) => {
                 let plain = self.session.as_mut().and_then(|s| s.open(&m));
                 if let Some(p) = plain {
                     self.on_record(&p);
+                    if let Some(n) = self.session.as_mut().filter(|_| self.resumes).and_then(|s| s.tell()) {
+                        self.send_json(json!({"t": "got", "n": n}));
+                    }
                 }
             }
         }
         self.dirty = true;
+    }
+
+    /// The relay, or the Mac in its room, went away. A Mac that can resume keeps its half of the
+    /// session: this phone keeps the other, with the conversation and the direct path.
+    fn lost_the_relay(&mut self) {
+        self.offer = None;
+        self.resuming = None;
+        if self.session.is_some() && self.resumes {
+            if self.direct_up.is_none() {
+                self.hold();
+            }
+        } else {
+            self.end_session();
+        }
+    }
+
+    /// Nothing reaches the Mac now. `check_resume` ends the session if it stays so.
+    fn hold(&mut self) {
+        self.apart.get_or_insert_with(Instant::now);
+        self.status = "Reconnecting…".into();
+    }
+
+    fn met_again(&mut self) {
+        self.apart = None;
+        self.resuming = None;
+    }
+
+    fn end_session(&mut self) {
+        let had_session = self.session.is_some();
+        self.met_again();
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
+        self.session = None;
+        self.invalidate_chat_models();
+        self.builds.lost(Instant::now());
+        self.twin.on_disconnected();
+        self.offer = None;
+        self.stop_direct();
+        self.abort_overlay_install();
+        self.abort_bundle_install("connection lost", false);
+        self.overlay_enroll_poll = None;
+        if had_session && (self.home_session || !self.muted || self.speaking) {
+            self.end_voice_session(false);
+        } else {
+            self.update_mic();
+            self.sync_wakelock();
+        }
+        if !self.relay_up {
+            self.status = "Reconnecting…".into();
+        } else if self.paired() {
+            self.status = format!("Waiting for {}…", self.mac_name());
+        }
+        self.dirty = true;
+    }
+
+    /// Both are in the room again: tell the Mac what arrived, whatever else is held.
+    fn ask_to_resume(&mut self) {
+        self.resuming = Some(Instant::now());
+        let Some(s) = self.session.as_mut() else { return };
+        let m = s.seal(&[&[0x10], json!({"t": "resume", "got": s.got()}).to_string().as_bytes()].concat());
+        self.relay_send(m);
+    }
+
+    /// The Mac says what it has: the rest goes again, and the session goes on.
+    fn on_resume(&mut self, got: u64) {
+        // With the direct path open its own acknowledgements see to what is on the way.
+        if self.direct_up.is_none() {
+            let Some(missed) = self.session.as_mut().and_then(|s| s.missed(got)) else {
+                println!("agent: too much was lost to resume; a new session");
+                self.end_session();
+                self.offer_hello();
+                return;
+            };
+            if let Some(at) = self.apart {
+                println!("agent: resumed after {} ms; {} records go again", at.elapsed().as_millis(), missed.len());
+            }
+            missed.into_iter().for_each(|m| self.relay_send(m));
+        }
+        self.met_again();
+        self.status = self.connected();
+    }
+
+    /// The Mac did not come back in time, or is back without its half of the session.
+    fn check_resume(&mut self, now: Instant) {
+        let past = |at: Option<Instant>, limit| at.is_some_and(|at| now.saturating_duration_since(at) > limit);
+        if past(self.resuming, RESUME_ANSWER) {
+            if self.direct_up.is_some() {
+                self.ask_to_resume(); // until it answers, or the direct path goes too
+            } else {
+                self.end_session();
+                self.offer_hello();
+            }
+        } else if past(self.apart, RESUME_WITHIN) {
+            self.end_session();
+        }
     }
 
     fn on_hello(&mut self, m: &[u8]) {
@@ -860,6 +975,10 @@ impl Agent {
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
+        self.met_again();
+        self.resumes = false; // until its hello says so
+        self.voice_ack = true;
+        self.awaiting_voice = None;
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.typed_status_supported = false;
@@ -876,7 +995,7 @@ impl Agent {
         self.os_session();
         if !self.muted && (self.pending_mic_wake || self.home_session) {
             println!("agent: waking Mac voice session after handshake");
-            self.send_json(json!({"t": "mic", "listening": true}));
+            self.request_voice(false);
         }
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
@@ -901,6 +1020,7 @@ impl Agent {
             "t": "hello",
             "typed_status": true,
             "app_bundle_stream": 1,
+            "store_target": (self.sys_hook)("store-target"),
             "chats": 1,
             "single_timeline": 1,
             "conversation_id": self.chat.conversation,
@@ -926,7 +1046,8 @@ impl Agent {
             "speech_mulaw": true,
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies,
-            "auto_apps": self.auto_apps
+            "auto_apps": self.auto_apps,
+            "resume": true
         });
         self.owner_os_hello(&mut hello, slot_sectors);
         self.send_json(hello);
@@ -1041,7 +1162,8 @@ impl Agent {
             if self.glass.in_flight() > 0 || self.glass.recently_active(SHIELD_GLASS_QUIET) {
                 return false;
             }
-            if self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
+            // What is held for a resume does not show in the queue.
+            if self.held() || self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
                 return false;
             }
         }
@@ -1102,7 +1224,29 @@ impl Agent {
             "llm_delta" | "llm_status" | "llm_result" => self.llm.answer(&v),
             "glass_resp" | "glass_chunk" | "glass_end" => self.glass.answer(&v),
             "llm_available" => self.llm.available = v["enabled"] == true,
+            "voice_status" => {
+                if !self.voice_ack || self.muted || !self.home_session
+                    || v["request"].as_u64() != Some(self.voice_request as u64) { return }
+                match v["ready"].as_bool() {
+                    Some(true) if self.awaiting_voice.take().is_some() => {
+                        self.update_mic();
+                        self.dirty = true;
+                    }
+                    Some(false) => self.voice_unavailable(&text("reason")),
+                    _ => {}
+                }
+            }
+            "resume" => {
+                if let Some(got) = v["got"].as_u64() { self.on_resume(got); }
+            }
+            "got" => {
+                if let (Some(s), Some(n)) = (self.session.as_mut(), v["n"].as_u64()) { s.confirmed(n); }
+            }
             "hello" => {
+                self.resumes = v["resume"] == true;
+                if let (false, Some(s)) = (self.resumes, self.session.as_mut()) { s.keep_nothing(); }
+                self.voice_ack = v["voice_ack"] == true;
+                if !self.voice_ack && self.awaiting_voice.take().is_some() { self.update_mic(); }
                 if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
                 self.typed_retry_at = None;
                 self.flush_pending_send();
@@ -1630,10 +1774,34 @@ impl Agent {
         self.connect();
     }
 
-    /// Listening whenever paired and not muted, in front or not: the runtime
-    /// keeps the agent's microphone on in the background (Home shows a mic).
+    fn request_voice(&mut self, barge: bool) {
+        if self.notice.as_ref().is_some_and(|n| n.heading == "Voice unavailable") {
+            self.notice = None;
+        }
+        let mut request = json!({"t":"mic", "listening":true});
+        if barge { request["barge"] = json!(true); }
+        if self.voice_ack {
+            self.voice_request = self.voice_request.wrapping_add(1);
+            self.awaiting_voice = Some(Instant::now());
+            request["request"] = json!(self.voice_request);
+        }
+        self.update_mic();
+        self.send_json(request);
+    }
+
+    fn voice_unavailable(&mut self, reason: &str) {
+        self.end_voice_session(true);
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(120).collect();
+        self.status = if reason.is_empty() { "Check Voice in Mac Settings > Models".into() } else { reason };
+        self.notice = Some(faceplate::Notice::new("Voice unavailable", &self.status, 6000));
+        violet::sys(&format!("notify Voice unavailable. {}", self.status));
+    }
+
+    /// Background calls need Mac readiness. Composer dictation uses its own handshake.
     fn update_mic(&mut self) {
-        let on = self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready)));
+        let call = !self.muted && self.awaiting_voice.is_none();
+        let dictation = self.focused && self.composer.dictation.as_ref().is_some_and(|d| d.ready);
+        let on = self.session.is_some() && (call || dictation);
         self.listening.store(on, Ordering::Relaxed);
     }
 
@@ -1678,11 +1846,31 @@ impl Agent {
         }
     }
 
+    // Route changes, unlike ordinary focus loss, retire the old microphone owner.
+    fn leave_voice_route(&mut self) {
+        self.cancel_dictation();
+        #[cfg(feature = "phone-voice")]
+        if self.phone.is_some() {
+            self.cancel_phone_mic();
+        }
+        if self.home_session || self.held_audio.is_some() || !self.muted
+            || self.awaiting_voice.is_some() || self.pending_mic_wake || self.pending_mic_since.is_some()
+        {
+            self.end_voice_session(true);
+        }
+        self.change_route = false;
+        self.let_go();
+        self.focused = false;
+    }
+
     /// End the active live voice session completely: clear state, stop speaker and mic capture,
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
         self.said.clear();
+        self.held_audio = None;
+        self.mac_hold.clear();
         self.home_session = false;
+        self.awaiting_voice = None;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
         self.muted = true;
@@ -1701,6 +1889,10 @@ impl Agent {
     /// Abort a pending tap-to-talk attempt if the Mac session does not come up in time,
     /// so a failed start neither leaks a wake lock nor wakes capture unexpectedly later.
     pub(crate) fn check_pending_mic_timeout(&mut self, now: Instant) {
+        if self.awaiting_voice.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT) {
+            self.voice_unavailable("Mac did not respond. Tap the mic to retry.");
+            return;
+        }
         if self.session.is_none()
             && (self.pending_mic_wake || self.home_session)
             && self.pending_mic_since.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT)
@@ -1724,19 +1916,50 @@ impl Agent {
         self.dirty = true;
     }
 
+    // Keep held audio local until release. Reuse the paired Mac's ordinary
+    // 16 kHz voice stream and silence frames so its selected model answers.
+    fn mac_hold_input(&mut self, value: &str) {
+        use violet::voice_hold::Action;
+        match self.mac_hold.read(value) {
+            Some(Action::Begin(_)) if self.session.is_some() && self.composer.dictation.is_none() => {
+                self.held_audio = None;
+                self.handle_agent_cmd(if self.speaking { "barge" } else { "talk" });
+                self.held_audio = Some(Vec::new());
+            }
+            Some(Action::Send) => {
+                let Some(audio) = self.held_audio.take() else { return };
+                if audio.len() < 3200 || self.session.is_none() {
+                    self.end_voice_session(true);
+                    return;
+                }
+                for packet in audio.chunks(8192) {
+                    self.send(0x22, packet);
+                }
+                self.send(0x23, &32000u32.to_le_bytes());
+                self.handle_agent_cmd("mute");
+                self.home_session = false;
+                self.sync_wakelock();
+            }
+            Some(Action::Cancel) if self.held_audio.is_some() => self.end_voice_session(true),
+            _ => {}
+        }
+    }
+
     /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
     /// Returns true when queued mic chunks should be drained.
     pub(crate) fn handle_agent_cmd(&mut self, verb: &str) -> bool {
+        if matches!(verb, "talk" | "mute" | "barge" | "end") && self.held_audio.take().is_some() {
+            self.mac_hold.clear();
+        }
         match verb {
             "talk" => {
                 self.home_session = true;
                 self.muted = false;
                 self.speech_origin_mac = false;
-                self.update_mic();
                 if self.session.is_some() {
                     self.pending_mic_wake = false;
                     self.pending_mic_since = None;
-                    self.send_json(json!({"t": "mic", "listening": true}));
+                    self.request_voice(false);
                 } else {
                     self.pending_mic_wake = true;
                     self.pending_mic_since = Some(Instant::now());
@@ -1751,6 +1974,7 @@ impl Agent {
             "mute" => {
                 self.home_session = true;
                 self.muted = true;
+                self.awaiting_voice = None;
                 self.pending_mic_wake = false;
                 // Muting a pending call keeps its connection deadline. The handshake
                 // will stay muted, and failure to connect still ends the session.
@@ -1772,11 +1996,10 @@ impl Agent {
                 self.stop_speaking(true);
                 self.muted = false;
                 self.speech_origin_mac = false;
-                self.update_mic();
                 if self.session.is_some() {
                     self.pending_mic_wake = false;
                     self.pending_mic_since = None;
-                    self.send_json(json!({"t": "mic", "listening": true, "barge": true}));
+                    self.request_voice(true);
                 } else {
                     self.pending_mic_wake = true;
                     self.pending_mic_since = Some(Instant::now());
@@ -2535,7 +2758,7 @@ impl Agent {
             if self.session.is_some() {
                 self.pending_mic_wake = false;
                 self.pending_mic_since = None;
-                self.send_json(json!({"t": "mic", "listening": true}));
+                self.request_voice(false);
             } else {
                 self.pending_mic_wake = true;
                 self.pending_mic_since = Some(Instant::now());
@@ -2602,6 +2825,20 @@ fn host_relay_up() -> bool {
     false
 }
 
+fn paired_voice(saved: &str) -> &'static str {
+    let choices = violet::faceplate::look::PHONE_VOICES;
+    choices.iter().copied().find(|&name| name == saved.trim()).unwrap_or(choices[0])
+}
+
+#[test]
+fn paired_voice_follows_the_phone_picker() {
+    for &name in violet::faceplate::look::PHONE_VOICES {
+        assert_eq!(paired_voice(&format!("{name}\n")), name);
+    }
+    assert_eq!(paired_voice(""), "bryony");
+    assert_eq!(paired_voice("unknown"), "bryony");
+}
+
 /// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
 fn shield_link_on() -> bool {
     violet::sys("shield-link").trim() == "on"
@@ -2613,13 +2850,14 @@ fn speak_mac_replies_on() -> bool {
     violet::sys("get fp.agentSpeakMac").trim() == "on"
 }
 
-/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): off until somebody
+/// turns it on; until then each app waits for a yes on the phone. A choice made before is kept: it is written there.
 fn auto_apps_on() -> bool {
     app_install_preference(violet::sys)
 }
 
 fn app_install_preference(mut sys: impl FnMut(&str) -> String) -> bool {
-    sys("get fp.agentAutoApps").trim() != "off"
+    sys("get fp.agentAutoApps").trim() == "on"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.
@@ -2800,6 +3038,22 @@ fn top_edge_prioritizes_live_voice_and_never_reports_a_build_percentage() {
 
 // Existing paired phones keep Mac on their first upgrade. New, unpaired phones
 // can sign in and use Phone immediately; an explicit Phone selection persists.
+fn settings_model(view: &Agent) -> String {
+    let id = view.models.selected.as_deref().unwrap_or("");
+    let choice = view.models.options.iter().find(|o| o.id == id);
+    let name = choice.and_then(|o| {
+        let selected = o.model.as_deref()?;
+        o.models.iter().find(|m| m.id == selected).map(|m| m.name.as_str()).or(Some(selected))
+    }).unwrap_or_else(|| match id {
+        "" => "On your Mac",
+        "phone" => "ChatGPT",
+        _ => models::label(id),
+    });
+    let mut value = name.split_whitespace().collect::<Vec<_>>().join("~");
+    while value.len() > 64 { value.pop(); }
+    value
+}
+
 fn start_in_phone(paired: bool, saved: Option<&str>) -> bool {
     !paired || saved == Some("phone")
 }
@@ -2820,6 +3074,7 @@ fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
     let fonts = Fonts::load();
+    let fresh = matches!(std::fs::metadata(SAVED), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
     let saved = Saved::load();
     let typography = violet::faceplate::Typography::load();
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -2920,6 +3175,10 @@ fn main() {
         secret: None,
         offer: None,
         session: None,
+        resumes: false,
+        peer_up: false,
+        apart: None,
+        resuming: None,
         relay_up: false,
         status: String::new(),
         activity: Activity::Listening,
@@ -2958,8 +3217,13 @@ fn main() {
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: true,
         home_session: false,
+        mac_hold: Default::default(),
+        held_audio: None,
         pending_mic_wake: false,
         pending_mic_since: None,
+        voice_ack: false,
+        voice_request: 0,
+        awaiting_voice: None,
         wakelock_held: false,
         wakelock_at: None,
         wakelock_hook: Box::new(|on| violet::sys(if on { "wakelock 1" } else { "wakelock 0" }).starts_with("ok")),
@@ -2991,6 +3255,7 @@ fn main() {
     // An old pairing is not a live connection. Prefer the owner's last route.
     let saved_route = std::fs::read_to_string("/data/agent.route").ok();
     let mut on_phone = enabled && start_in_phone(a.paired(), saved_route.as_deref());
+    let mut setup = onboarding::Setup::start(fresh,enabled,&a,local.as_deref());
     if on_phone { a.focused=false; }
     if let Some(pairing) = a.saved.screenshot_pairing() {
         let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
@@ -3036,15 +3301,22 @@ fn main() {
     host_phase(&mut a);
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    #[cfg(feature="phone-live")]
+    let mut warmed = false;
     let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
     let mut last_voice_pub = Instant::now() - Duration::from_secs(1);
     let mut last_voice_active = false;
     let mut mic_glow_level: f32 = 0.0;
     let mut last_cmd = String::new();
+    let mut settings_snapshot = None;
+    let mut settings_target: Option<String> = None;
     let mut voice_command_token = String::from("-");
     let mut last_voice_command_token = String::new();
     let mut last_voice_muted = true;
     let mut last_voice_connecting = false;
+    let mut mac_voice = None;
+    let mut voice_checked = Instant::now();
+    let mut was_listening = false;
     let mut last_edge = None;
     let mut shown_words = 0;
     let mut last_ui_pub = String::new();
@@ -3092,6 +3364,10 @@ fn main() {
         while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
+                Msg::Ui(e) if setup.active() && e.kind != violet::device::LIFECYCLE => {
+                    let view = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+                    if view.focused { setup.event(view,&e); touched=true; }
+                }
                 Msg::Ui(e) if on_phone => {
                     let view = local.as_deref_mut().unwrap();
                     if e.focus_gained() {
@@ -3101,6 +3377,7 @@ fn main() {
                     } else if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                         #[cfg(feature = "phone-voice")]
                         view.phone_focus_lost();
+                        setup.blur(view);
                         view.focused = false;
                         view.let_go();
                         touch_start = None;
@@ -3123,6 +3400,7 @@ fn main() {
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
+                    setup.blur(&mut a);
                     agent_focus_lost(&mut a);
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
@@ -3133,7 +3411,7 @@ fn main() {
                 // An old path's leftovers still go through the relay.
                 Msg::Direct(_, direct::Event::Down(_, unsent)) => {
                     for m in unsent {
-                        a.relay_send(m);
+                        a.relay_record(m);
                     }
                 }
                 Msg::Direct(..) => {}
@@ -3188,6 +3466,15 @@ fn main() {
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
                 voice::Mic::Samples(pcm, peak, at, paired) => {
+                    if let Some(audio) = a.held_audio.as_mut() {
+                        if audio.len() + pcm.len()/2 > 20 * 16000 {
+                            a.end_voice_session(true);
+                        } else {
+                            audio.extend(voice::mulaw(&pcm));
+                            mic_glow_level = (peak as f32 / 4800.).clamp(0., 1.);
+                        }
+                        continue;
+                    }
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -3273,10 +3560,8 @@ fn main() {
             }
             if (on_phone && view.change_route) || (!on_phone && a.change_route) {
                 let (from,to) = if on_phone { (&mut *view,&mut a) } else { (&mut a,&mut *view) };
-                from.change_route = false;
-                from.let_go();
                 to.focused = from.focused;
-                from.focused = false;
+                from.leave_voice_route();
                 // Each route already owns its composer, attachments and chat.
                 // Changing routes must not move or overwrite an unsent draft.
                 on_phone = !on_phone;
@@ -3311,6 +3596,69 @@ fn main() {
         }
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
+            #[cfg(feature="phone-live")]
+            if !warmed && enabled && violet::sys("front home-ready").trim()=="ok ready" {
+                if let Some(phone)=local.as_deref_mut().and_then(|view|view.phone.as_deref_mut()) {
+                    phone.warm_on_home();
+                    warmed=true;
+                }
+            }
+            // Settings owns the request. Switch through the regular route change so
+            // each conversation keeps its draft, model service and voice lifecycle.
+            if !setup.active() {
+                let pref = violet::sys("get agent.prefs");
+                let dest = pref.trim();
+                if matches!(dest, "phone" | "mac" | "account" | "signin" | "model" | "pair") {
+                    if violet::sys("set agent.prefs -").trim() == "ok" {
+                        settings_target = Some(dest.to_owned());
+                    }
+                }
+                if let Some(target) = settings_target.as_deref() {
+                    let phone = enabled && match target {
+                        "phone" | "account" | "signin" => true,
+                        "mac" | "pair" => false,
+                        _ => on_phone,
+                    };
+                    let current = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+                    if phone != on_phone {
+                        current.change_route = true;
+                    } else if matches!(target, "phone" | "mac") || current.focused {
+                        match target {
+                            "signin" | "account" if phone => {
+                                current.models.open = false;
+                                current.phone_menu("account");
+                                if target == "signin" && current.phone_settings() {
+                                    current.start_setup_login();
+                                }
+                            }
+                            "model" => {
+                                current.retry_phone_models();
+                                current.models.open = true;
+                                current.composer.attachment_menu = false;
+                            }
+                            _ => {}
+                        }
+                        current.dirty = true;
+                        settings_target = None;
+                    }
+                }
+            }
+            // Use the paired audio channel for the handset's playback preference.
+            // Reannounce on a fresh session in case the Mac worker restarted.
+            let listening = a.listening.load(Ordering::Relaxed);
+            if on_phone || a.session.is_none() {
+                mac_voice = None;
+            } else if mac_voice.is_none() || (listening && !was_listening)
+                || voice_checked.elapsed() >= Duration::from_millis(500)
+            {
+                voice_checked = Instant::now();
+                let name = paired_voice(&violet::sys("get fp.agentVoice"));
+                if mac_voice != Some(name) || (listening && !was_listening) {
+                    a.send_json_sure(json!({"t":"audio_report","msg":{"type":"voice_selection","voice":name}}));
+                    mac_voice = Some(name);
+                }
+            }
+            was_listening = listening;
             if !on_phone { a.receive_send(); }
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
@@ -3327,18 +3675,44 @@ fn main() {
                         #[cfg(not(feature="phone-live"))]
                         if matches!(verb,"end"|"mute"|"barge"){local.as_deref_mut().unwrap().cancel_phone_mic();}
                     }
-                    if !on_phone && a.handle_agent_cmd(verb) {
+                    // Settings revokes the saved Mac peer even when Phone is active.
+                    if verb == "unpair" {
+                        a.unpair(true);
+                        if !a.paired() {
+                            if let Some(view) = local.as_deref_mut() {
+                                view.set_phone_paired(false);
+                                if !on_phone { a.change_route = true; }
+                            }
+                        }
+                    } else if !on_phone && a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
                     }
                 }
             }
-            #[cfg(feature = "phone-voice")]
-            if on_phone {
-                let hold = violet::sys("get agent.hold");
+            let hold = violet::sys("get agent.hold");
+            if !on_phone {
+                a.mac_hold_input(hold.trim());
+            } else {
+                #[cfg(feature = "phone-voice")]
                 local.as_deref_mut().unwrap().phone_hold_input(hold.trim());
             }
             let phone_phase = local.as_deref().map_or("idle", |v|v.phone_voice_phase());
             let phone_ready = local.as_deref().is_some_and(|v|v.phone_voice_ready());
+            let active_view = if on_phone { local.as_deref().unwrap() } else { &a };
+            let mac = if a.paired() {
+                let name = a.mac_name().replace(['|', '~'], " ").split_whitespace().collect::<Vec<_>>().join("~");
+                let mut name = name;
+                while name.len() > 62 { name.pop(); }
+                format!("{}|{}", name, u8::from(a.session.is_some()))
+            } else { "-".into() };
+            let snapshot = (phone_ready, on_phone, settings_model(active_view), mac);
+            if settings_snapshot.as_ref() != Some(&snapshot) {
+                let state = if !enabled { "off" } else if phone_ready { "signed" } else { "out" };
+                violet::sys(&format!("set agent.account {state}"));
+                violet::sys(&format!("set agent.model {}", snapshot.2));
+                violet::sys(&format!("set agent.mac {}", snapshot.3));
+                settings_snapshot = Some(snapshot);
+            }
             if on_phone && cfg!(feature="phone-voice") {
                 let voice_mode = if phone_ready { if cfg!(feature="phone-live"){"phone-live"}else{"ptt"} } else { "text" };
                 if violet::sys("get agent.voice").trim() != voice_mode {
@@ -3349,7 +3723,7 @@ fn main() {
                 "unpaired"
             } else if !a.home_session && a.muted && !a.speaking {
                 "idle"
-            } else if a.session.is_none() {
+            } else if a.session.is_none() || a.awaiting_voice.is_some() {
                 "connecting"
             } else if a.speaking || a.activity == Activity::Speaking {
                 "speaking"
@@ -3452,7 +3826,7 @@ fn main() {
             let voice_active = if on_phone { phone_phase != "idle" } else { a.header_voice_active() };
             let muted = !on_phone && a.muted;
             let interval = if voice_active { VOICE_LEVEL_EVERY } else { Duration::from_millis(500) };
-            let connecting = !on_phone && voice_active && a.session.is_none();
+            let connecting = !on_phone && voice_active && (a.session.is_none() || a.awaiting_voice.is_some());
             if voice_active != last_voice_active || muted != last_voice_muted
                 || connecting != last_voice_connecting || voice_command_token != last_voice_command_token
                 || (voice_active && last_voice_pub.elapsed() >= interval) {
@@ -3479,6 +3853,7 @@ fn main() {
             a.direct_next = None;
             a.start_direct();
         }
+        a.check_resume(Instant::now());
         if a.should_offer_again(Instant::now()) {
             a.offer_hello();
         }
@@ -3503,9 +3878,10 @@ fn main() {
         // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
         // and for the ring where the answer will stand while the agent thinks)
         let a = if on_phone { local.as_deref_mut().unwrap() } else { &mut a };
+        setup.tick(a);
         a.step_sheet();
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
-        let motion = if a.phone_settings() {faceplate::Motion::Still} else {faceplate::motion(&a)};
+        let motion = if setup.active() || a.phone_settings() {faceplate::Motion::Still} else {faceplate::motion(&a)};
         let moving = a.focused && (opening || motion != faceplate::Motion::Still);
         if a.focused && (opening || motion == faceplate::Motion::Whole) {
             a.dirty = true;
@@ -3539,8 +3915,10 @@ fn main() {
                     }
                     None => {
                         a.dirty = false;
+                        if setup.active() {setup.draw(a,&mut c,&fonts);} else {
                         if !a.phone_settings() { faceplate::frame(&a, &mut c, &typography, &fonts); }
                         a.draw_phone_overlay(&mut c,&fonts);
+                        }
                         screen.show_all(&c);
                         if a.phone.is_some() { standalone::timing::submitted(); }
                     }
@@ -3637,7 +4015,7 @@ pub(crate) mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     use crate::{link, secure, Activity, Agent};
 
@@ -3740,6 +4118,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn voice_legacy_hello_releases_a_request_sent_during_handshake() {
+        let (mut a, ..) = connected_agent();
+        a.voice_ack = true;
+        a.handle_agent_cmd("talk");
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t":"hello","typed_status":true}));
+        assert!(a.listening.load(Ordering::Relaxed) && a.awaiting_voice.is_none());
+    }
+
+    #[test]
+    fn voice_waits_for_this_request_and_recovers_after_a_worker_crash() {
+        let (mut a, rx, mut mac, ..) = connected_agent();
+        a.on_json(json!({"t":"hello", "voice_ack":true}));
+        a.handle_agent_cmd("talk");
+        let request = a.voice_request;
+        assert!(drain_json(&rx, &mut mac).iter().any(|m| m["t"] == "mic" && m["request"] == request));
+        assert!(!a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        a.on_json(json!({"t":"voice_status","request":request,"ready":true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t":"voice_status","request":request,"ready":false,"reason":"Repair Voice on Mac"}));
+        assert!(!a.listening.load(Ordering::Relaxed) && !a.wakelock_held && a.notice.is_some());
+        assert_eq!(a.status, "Repair Voice on Mac");
+        a.handle_agent_cmd("talk");
+        a.on_json(json!({"t":"voice_status","request":request,"ready":true}));
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+        assert!(a.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unanswered_voice_request_times_out_and_late_ready_cannot_unmute() {
+        let (mut a, ..) = connected_agent();
+        a.voice_ack = true;
+        a.handle_agent_cmd("talk");
+        a.check_pending_mic_timeout(a.awaiting_voice.unwrap() + super::PENDING_MIC_TIMEOUT);
+        assert!(a.muted && !a.wakelock_held && a.status.contains("retry"));
+        a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.handle_agent_cmd("talk");
+        a.handle_agent_cmd("mute");
+        a.on_json(json!({"t":"voice_status","request":a.voice_request,"ready":true}));
+        assert!(a.muted && a.awaiting_voice.is_none() && !a.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn opening_agent_preserves_the_live_home_voice_session() {
         let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
         a.focused = false;
@@ -3767,6 +4190,24 @@ pub(crate) mod tests {
         assert!(a.wakelock_held);
         assert!(drain_json(&rx, &mut mac_s).is_empty(), "focus_gained must not send mic end or reconnect");
         assert_eq!(*locks.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn side_hold_sends_once_on_release_and_discards_on_cancel() {
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        for (token, release) in [("power-1", "cancel"), ("power-2", "send")] {
+            a.mac_hold_input(&format!("{token}:down"));
+            assert!(a.listening.load(Ordering::Relaxed));
+            a.held_audio.as_mut().unwrap().resize(8000, 17);
+            a.mac_hold_input(&format!("{token}:down"));
+            assert_eq!(a.held_audio.as_ref().unwrap().len(), 8000);
+            let done = format!("{token}:{release}");
+            a.mac_hold_input(&done);
+            a.mac_hold_input(&done);
+            assert!(!a.listening.load(Ordering::Relaxed) && !a.home_session);
+            let packets: Vec<_> = rx.try_iter().filter_map(|m| mac.open(&m)).map(|m|m[0]).collect();
+            assert_eq!(packets.iter().filter(|&&kind| kind == 0x22).count(), usize::from(release == "send"));
+        }
     }
 
     #[test]
@@ -3800,6 +4241,24 @@ pub(crate) mod tests {
         let ended = drain_json(&rx, &mut mac_s);
         assert!(ended.iter().any(|m| *m == serde_json::json!({"t": "mic", "listening": false, "end": true})));
         assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn switching_from_mac_to_phone_ends_live_capture_and_preserves_draft() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        a.handle_agent_cmd("talk");
+        let _ = drain_json(&rx, &mut mac_s);
+        assert!(a.listening.load(Ordering::Relaxed) && a.held_audio.is_none());
+        a.composer.draft = "unsent".into();
+        a.change_route = true;
+        a.leave_voice_route();
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(a.muted && !a.home_session && !a.focused && !a.change_route);
+        assert!(!a.wakelock_held && !a.pending_mic_wake);
+        assert_eq!(a.composer.draft, "unsent");
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+        assert_eq!(drain_json(&rx, &mut mac_s).iter().filter(|v| v["t"] == "mic"
+            && v["listening"] == false && v["end"] == true).count(), 1);
     }
 
     #[test]
@@ -3974,6 +4433,99 @@ pub(crate) mod tests {
         let messages = drain_json(&rx, &mut mac_session);
         assert!(messages.iter().any(|m| m["t"] == "hello" && m["listening"] == false));
         assert!(!messages.iter().any(|m| m["t"] == "mic" && m["listening"] == true));
+    }
+
+    /// In a conversation with a Mac that can resume, through the relay.
+    fn talking() -> (Agent, Receiver<Vec<u8>>, secure::Session, secure::Identity, [u8; 16]) {
+        let (mut a, rx, mut mac_s, mac, room, _) = connected_agent();
+        a.peer_up = true;
+        let hello = mac_s.seal(&[&[0x10], json!({"t": "hello", "resume": true}).to_string().as_bytes()].concat());
+        a.on_net(link::Net::Message(hello));
+        assert!(a.resumes && !a.held());
+        a.home_session = true;
+        a.muted = false;
+        a.update_mic();
+        drain_json(&rx, &mut mac_s);
+        (a, rx, mac_s, mac, room)
+    }
+
+    #[test]
+    fn a_conversation_goes_on_after_the_relay_was_away() {
+        for down in [vec![link::Net::Lost("cut".into()), link::Net::Connected], vec![link::Net::PeerDown], vec![]] {
+            let (mut a, rx, mut mac_s, ..) = talking();
+            a.send_json(json!({"t": "lost on the way"}));
+            rx.try_recv().unwrap();
+            let gone = !down.is_empty();
+            for e in down { a.on_net(e); }
+            assert!(a.session.is_some() && a.home_session && !a.muted && a.listening.load(Ordering::Relaxed));
+            a.send_json(json!({"t": "said meanwhile"}));
+            if gone { assert!(rx.try_recv().is_err(), "the session holds it"); } else { rx.try_recv().unwrap(); }
+            a.check_resume(Instant::now() + Duration::from_secs(20));
+            a.on_net(link::Net::PeerUp);
+            let asked = drain_json(&rx, &mut mac_s);
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0]["t"] == "resume" && asked[0]["got"] == 1, "{asked:?}");
+            a.send_json(json!({"t": "too early"}));
+            assert!(rx.try_recv().is_err());
+            let answer = mac_s.seal(&[&[0x10], json!({"t": "resume", "got": mac_s.got()}).to_string().as_bytes()].concat());
+            a.on_net(link::Net::Message(answer));
+            let got: Vec<_> = drain_json(&rx, &mut mac_s).iter().map(|v| v["t"].as_str().unwrap().to_string()).collect();
+            assert_eq!(got, ["lost on the way", "said meanwhile", "too early"], "once each, in order");
+            assert!(a.apart.is_none() && a.resuming.is_none() && a.offer.is_none());
+            a.send_json(json!({"t": "after"}));
+            assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "after");
+            a.check_resume(Instant::now() + Duration::from_secs(60));
+            assert!(a.session.is_some() && a.home_session);
+        }
+    }
+
+    #[test]
+    fn a_conversation_ends_when_the_mac_does_not_come_back() {
+        let (mut a, rx, ..) = talking();
+        a.shield_requested = true;
+        a.shield_on = true;
+        assert!(a.should_poll_shield());
+        a.on_net(link::Net::PeerDown);
+        assert!(!a.should_poll_shield(), "its telemetry would crowd out the conversation");
+        a.check_resume(Instant::now() + super::RESUME_WITHIN + Duration::from_secs(1));
+        assert!(a.session.is_none() && !a.home_session && a.muted && !a.listening.load(Ordering::Relaxed));
+        // and the Mac's return does not wake the microphone
+        a.on_net(link::Net::PeerUp);
+        assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+        assert!(a.muted && !a.pending_mic_wake);
+    }
+
+    #[test]
+    fn a_mac_that_started_again_gets_a_new_session() {
+        let (mut a, rx, mut mac_s, ..) = talking();
+        a.on_net(link::Net::PeerDown);
+        a.on_net(link::Net::PeerUp);
+        assert_eq!(drain_json(&rx, &mut mac_s).len(), 1);
+        a.check_resume(Instant::now() + super::RESUME_ANSWER + Duration::from_secs(1));
+        assert!(a.session.is_none() && a.muted);
+        assert_eq!(rx.try_recv().unwrap()[0], secure::HELLO);
+    }
+
+    #[test]
+    fn the_direct_path_stays_open_without_the_relay() {
+        let (mut a, rx, mut mac_s, ..) = talking();
+        let (tx, direct) = mpsc::channel();
+        a.direct = Some(tx);
+        a.direct_up = Some("10.0.0.2:9".parse().unwrap());
+        a.on_net(link::Net::Lost("cut".into()));
+        a.check_resume(Instant::now() + Duration::from_secs(600));
+        assert!(a.session.is_some() && a.home_session && a.apart.is_none());
+        a.send_json(json!({"t": "x"}));
+        let Ok(super::direct::Cmd::Send(m)) = direct.try_recv() else { panic!("not sent directly") };
+        // It goes too, with that record in it: now the session waits for the relay, which brings it.
+        a.on_direct(super::direct::Event::Down("lost".into(), vec![m]));
+        assert!(a.apart.is_some() && a.session.is_some() && rx.try_recv().is_err());
+        a.on_net(link::Net::Connected);
+        a.on_net(link::Net::PeerUp);
+        assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "resume");
+        let answer = mac_s.seal(&[&[0x10], json!({"t": "resume", "got": mac_s.got()}).to_string().as_bytes()].concat());
+        a.on_net(link::Net::Message(answer));
+        assert_eq!(drain_json(&rx, &mut mac_s)[0]["t"], "x");
     }
 
     #[test]
@@ -4589,13 +5141,24 @@ pub(crate) mod tests {
             });
         }
 
-        // Unset fp.agentAutoApps -> hello advertises auto_apps=true and never auto_system=true.
+        // Unset fp.agentAutoApps -> hello advertises auto_apps=false and never auto_system=true.
         a.auto_apps = a.read_auto_apps();
         a.say_hello();
         let msgs = drain_json(&rx, &mut mac_s);
         let hello = msgs.iter().find(|m| m["t"] == "hello").expect("hello packet");
-        assert_eq!(hello["auto_apps"], json!(true));
+        assert_eq!(hello["auto_apps"], json!(false));
         assert!(hello.get("auto_system").is_none(), "automatic OS installation must not be advertised");
+        // What cannot be read is no yes either.
+        for (said, on) in [("error\n", false), ("\n", false), ("ON\n", false), ("off\n", false), ("on\n", true)] {
+            assert_eq!(crate::app_install_preference(|_| said.into()), on, "{said:?}");
+        }
+
+        // Turned on before: kept.
+        *pref.lock().unwrap() = String::from("on\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(a.auto_apps);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![json!({"t": "install_prefs", "apps": true})]);
 
         // Flip fp.agentAutoApps -> "off" and run real poll_shield(): emits live install_prefs(apps=false).
         *pref.lock().unwrap() = String::from("off\n");

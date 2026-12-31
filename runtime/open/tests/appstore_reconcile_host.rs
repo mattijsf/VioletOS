@@ -62,6 +62,8 @@ mod twin;
 mod fs;
 #[path = "../bundle.rs"]
 mod bundle;
+#[path = "../abi.rs"]
+mod abi;
 #[path = "../appstore.rs"]
 mod appstore;
 
@@ -548,7 +550,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     let body = b"VVT1\x01\0\0\0\0\0\0\0\0\0\0\0";
     store.accept_verdicts(&mut medium, body, b"fixture", |bytes, sig| bytes == body && sig == b"fixture").unwrap();
     let (p1, len1, d1) = stage(&mut store, &mut fs, &mut medium, 1);
-    let initial = store.prepare_release(&mut medium, "chat", len1, p1).unwrap();
+    let initial = store.prepare_release(&fs, &mut medium, "chat", len1, p1).unwrap();
     assert!(!initial.requires_migration_approval());
     store.commit_release(&mut fs, &mut medium, initial, 1).unwrap();
     assert_eq!(store.previous_credential("chat", &d1, "account"), None);
@@ -592,14 +594,14 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert!(store.writable());
     assert!(store.is_protected("chat"));
     let (p2, len2, d2) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
     assert!(prepared.requires_migration_approval());
     let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
-    assert!(store.prepare_release(&mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }).is_err());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, appstore::Provenance { repository: 456, ..p3.clone() }).is_err());
     assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "chat", len3, p3.artifact, 3).is_err());
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
     medium.write_budget = Some(2); // New metadata and hash table durable, cut before directory.
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
     medium.write_budget = None;
@@ -607,7 +609,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     let mut store = appstore::Store::load(&mut fs, &mut medium);
     assert_eq!(store.entries[0].protected.as_ref().unwrap().executable, d1);
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
-    let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
+    let prepared = store.prepare_release(&fs, &mut medium, "chat", len2, p2.clone()).unwrap();
     medium.refuse_check = true; // New directory durable, anchor check response lost.
     store.commit_release(&mut fs, &mut medium, prepared, 2).unwrap();
     medium.refuse_check = false;
@@ -627,9 +629,9 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert_eq!(store.previous_credential("chat", &d2, "account"), None);
     assert_eq!(store.previous_credential("chat", &d2, "messages"), Some(d1));
     let (p3, len3, _) = stage(&mut store, &mut fs, &mut medium, 3);
-    assert!(store.prepare_release(&mut medium, "chat", len3, p3.clone()).is_err());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3.clone()).is_err());
     assert!(store.acknowledge_credential(&mut medium, "chat", &d2, "messages"));
-    assert!(store.prepare_release(&mut medium, "chat", len3, p3).is_ok());
+    assert!(store.prepare_release(&fs, &mut medium, "chat", len3, p3).is_ok());
     store.abort_bundle_upload("chat");
     assert!(store.remove(&mut fs, &mut medium, "chat").is_err());
     let overlay = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"chat\tChat\n", 0o100644),
@@ -1014,4 +1016,154 @@ fn signed_support_aliases_keep_browser_permissions_and_worker_identity() {
     let wrong = [("violet-auth", "vau111111111", [0xab; 32], &[][..])];
     assert!(store.entry_for_owner_with("violet-auth", &wrong).is_none(), "wrong sealed digest must not resolve");
     assert!(store.entry_for_owner_with("notes", &pins).is_none());
+}
+
+#[test]
+fn support_bundles_survive_restart_without_home_tiles() {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"notes\tNotes\n", 0o100644)]);
+    let mut fs = fs::Fs::new(image);
+    let mut medium = HostMedium::new(8192);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let raw = bundle::encode_with("bin/ladybird", "caps: net\n", &[("bin/ladybird", 0o755, b"#!/bin/python3\n")], true).unwrap();
+    for name in ["violet-auth", "vau1234abcde", "vvo1234abcde", "vnt1234abcde", "vsk1234abcde", "vault"] {
+        store.push_bundle_chunk(&mut fs, &mut medium, name, "Browser", 0, &raw, 1).unwrap();
+        store.push_bundle_finish_verified(&mut fs, &mut medium, name, raw.len() as u32, sha256(&raw), 1).unwrap();
+    }
+    let store = appstore::Store::load(&mut fs, &mut medium);
+    let home = titles(&fs);
+    assert!(home.contains("notes") && home.contains("vault"));
+    for name in ["violet-auth", "vau1234abcde", "vvo1234abcde", "vnt1234abcde", "vsk1234abcde"] {
+        assert!(store.has(name) && !home.contains(name));
+    }
+}
+
+#[test]
+fn chunked_bundle_retry_returns_false_for_add_and_update() {
+    let mut medium = HostMedium::new(2048);
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("tmp", &[], 0o040777)]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+
+    let raw = bundle::encode_with(
+        "bin/app",
+        "data: count\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(1)\n".as_slice())],
+        true,
+    )
+    .expect("chunked bundle");
+    let digest: String = sha256(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    let stage = format!("/tmp/get-{digest}");
+
+    *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+    let first_sector = store.twin_bundle("counter", &fs).unwrap().first_sector;
+    let first_gen = medium.sealed_gen;
+
+    *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+    assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(false));
+    assert_eq!(store.twin_bundle("counter", &fs).unwrap().first_sector, first_sector);
+    assert_eq!(medium.sealed_gen, first_gen);
+
+    let updated = bundle::encode_with(
+        "bin/app",
+        "data: count\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(2)\n".as_slice())],
+        true,
+    )
+    .expect("updated chunked bundle");
+    let updated_digest: String = sha256(&updated).iter().map(|b| format!("{b:02x}")).collect();
+    let updated_stage = format!("/tmp/get-{updated_digest}");
+    *fs.writable(&updated_stage, true, true, 4).unwrap() = updated;
+    assert_eq!(
+        store.add_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 4),
+        Err("remove existing version first")
+    );
+    assert_eq!(
+        store.update_app(&mut fs, &mut medium, "counter", "Counter", &updated_digest, 5),
+        Ok(true)
+    );
+}
+
+#[test]
+fn chunked_bundle_update_repairs_corrupted_payload_and_preserves_app_data() {
+    let big_asset = vec![0x5cu8; 80_000];
+    let raw = bundle::encode_with(
+        "bin/app",
+        "data: counter\n",
+        &[("bin/app", 0o755, b"#!/bin/python3\nprint(1)\n".as_slice()), ("assets/blob.bin", 0o644, big_asset.as_slice())],
+        true,
+    )
+    .expect("chunked bundle");
+    let raw_hash = sha256(&raw);
+    let digest: String = raw_hash.iter().map(|b| format!("{b:02x}")).collect();
+    let stage = format!("/tmp/get-{digest}");
+    let payload_start = bundle::parse_header(&raw).unwrap().payload_start().unwrap();
+
+    for streamed in [false, true] {
+        let mut medium = HostMedium::new(8192);
+        let image = leaked_cpio(&[("apps", &[], 0o040755), ("data", &[], 0o040755), ("tmp", &[], 0o040777)]);
+        let mut fs = fs::Fs::new(image);
+        let mut store = appstore::Store::load(&mut fs, &mut medium);
+        *fs.writable("/data/counter", true, true, 1).unwrap() = b"saved-state".to_vec();
+
+        if streamed {
+            for (off, part) in raw.chunks(65536).enumerate() {
+                assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "counter", "Counter", (off * 65536) as u32, part, 1), Ok(false));
+            }
+            assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "counter", raw.len() as u32, raw_hash, 1), Ok(()));
+        } else {
+            *fs.writable(&stage, true, true, 1).unwrap() = raw.clone();
+            assert_eq!(store.add_app(&mut fs, &mut medium, "counter", "Counter", &digest, 1), Ok(true));
+        }
+
+        let gen_before = medium.sealed_gen;
+        *fs.writable(&stage, true, true, 2).unwrap() = raw.clone();
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 2), Ok(false));
+        assert_eq!(medium.sealed_gen, gen_before);
+
+        let backing = store.twin_bundle("counter", &fs).unwrap();
+        let payload_sector = backing.first_sector as usize + (payload_start as usize / 512);
+        medium.sectors[payload_sector + 128][0] ^= 0xff;
+        assert!(appstore::Store::read_bundle_archive_slice(&mut medium, backing.first_sector, backing.len, u64::from(payload_start) + 65536, 4096).is_none());
+
+        *fs.writable(&stage, true, true, 3).unwrap() = raw.clone();
+        assert_eq!(store.update_app(&mut fs, &mut medium, "counter", "Counter", &digest, 3), Ok(true));
+        assert_ne!(medium.sealed_gen, gen_before);
+        assert_eq!(fs.contents("/data/counter"), Some(b"saved-state".as_slice()));
+
+        let mut fs2 = fs::Fs::new(image);
+        let store2 = appstore::Store::load(&mut fs2, &mut medium);
+        let b2 = store2.twin_bundle("counter", &fs2).unwrap();
+        let mut restored = Vec::with_capacity(raw.len());
+        let mut pos = 0u64;
+        while (pos as usize) < raw.len() {
+            let piece = appstore::Store::read_bundle_archive_slice(&mut medium, b2.first_sector, b2.len, pos, 64 * 1024).unwrap();
+            restored.extend_from_slice(&piece);
+            pos += piece.len() as u64;
+        }
+        assert_eq!(restored, raw);
+    }
+}
+
+#[test]
+fn store_checks_requirements_before_replacing_an_app() {
+    let (mut medium, mut fs, mut store) = plain(4096);
+    let old = b"\x7fELF old";
+    put(&mut store, &mut fs, &mut medium, "demo", old).unwrap();
+    let previous = store.bundle_digest("demo");
+    let github = appstore::Origin::Github { owner: 1, repo: 2 };
+    assert!(store.store_fit(&fs, "demo", 8192, github, "replace").is_err());
+    assert!(store.store_fit(&fs, "demo", 8192, appstore::Origin::Local, "fresh-install-only").is_err());
+    assert_eq!(store.store_query(&fs, "other 8192 1 2 replace".split_whitespace()), "ok\n");
+    for text in ["min-api: 999", "requires: camera", "min-api: broken", "requires: future"] {
+        let raw = bundle::encode("bin/demo", text, &[("bin/demo", 0o755, b"new")]).unwrap();
+        store.push_bundle_chunk(&mut fs, &mut medium, "demo", "Demo", 0, &raw, 1).unwrap();
+        assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "demo", raw.len() as u32, sha256(&raw), 1).is_err());
+        assert_eq!(store.bundle_digest("demo"), previous);
+        assert_eq!(mounted(&fs, &mut medium, "demo"), old);
+    }
+    let raw = bundle::encode("bin/demo", "caps: camera\nmin-api: 1", &[("bin/demo", 0o755, b"new")]).unwrap();
+    store.push_bundle_chunk(&mut fs, &mut medium, "demo", "Demo", 0, &raw, 1).unwrap();
+    assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "demo", raw.len() as u32, sha256(&raw), 1), Err("install approval pending"));
 }

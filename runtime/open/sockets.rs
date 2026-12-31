@@ -118,7 +118,11 @@ impl Runtime {
     /// slots.rs `alloc`): the apps that may run, and `FRONT` for the app in
     /// front and its other processes, which take what the others do not need.
     fn net_apps(&self, i: usize) -> usize {
-        let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
+        // Agent serves voice over other apps. Only its built-in executable
+        // gets foreground socket allocation, without changing Shield focus.
+        let front = self.apps[i].as_ref().is_some_and(|a| {
+            (!a.new_hash && a.path == super::appstore::INSTALLER) || self.shield_front(&a.owner)
+        });
         super::QUOTA_APPS | if front { super::slots::FRONT } else { 0 }
     }
     /// The app (App::owner) app `i` is part of; forked children share it.
@@ -137,6 +141,20 @@ impl Runtime {
             Origin::Other => None,
         };
         text.map_or(0, loopback::serve_words)
+    }
+    /// Is app `i` the Ladybird browser itself (loopback::ladybird)?
+    fn is_ladybird(&self, i: usize) -> bool {
+        use super::{appstore, policy::Origin};
+        let owner = self.owner_of(i);
+        let (image, repo) = match self.profile(i).origin {
+            Origin::Image => (true, None),
+            Origin::Installed => (false, match self.store.entry_for_owner(owner) {
+                Some(e) if !self.store.revoked(e) => match e.origin { appstore::Origin::Github { repo, .. } => Some(repo), _ => None },
+                _ => None,
+            }),
+            Origin::Other => return false,
+        };
+        loopback::ladybird(owner, image, repo)
     }
     /// May app `i` reach a socket that app `j` holds?
     fn reaches(&self, i: usize, j: usize) -> bool {
@@ -664,8 +682,8 @@ impl Runtime {
         });
         let Some((j, g)) = listener else { return (self.net.online() != 3).then_some(ECONNREFUSED) };
         // The private model listener accepts only agent_channel, which supplies
-        // consent-checked caller identity. Other TCP listeners follow serve: apps.
-        if !loopback::may_reach_tcp(self.owner_of(i) == self.owner_of(j), self.serves(j), port) {
+        // consent-checked caller identity. Other TCP listeners follow serve:.
+        if !loopback::may_reach_tcp(self.owner_of(i) == self.owner_of(j), self.serves(j), port, self.is_ladybird(i)) {
             return Some(ECONNREFUSED);
         }
         // The port it was bound to, if it was.

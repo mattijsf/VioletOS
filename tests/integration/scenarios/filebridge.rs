@@ -238,6 +238,46 @@ fn a_fault_in_the_bridge_fails_the_call_in_flight_and_restarts_it_alone() {
     assert_eq!(fb::data::probe_fault(), proto::EINVAL);
 }
 
+/// "No such file" is said of a file that is not there, never of one that could
+/// not be looked up: an app that hears it starts with an empty file of its own.
+#[test]
+fn a_failed_lookup_is_an_error_and_not_a_missing_file() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    for (path, bytes) in [("/data/notes.list", &b"all of them"[..]), ("/data/notes.other", b"1")] {
+        assert!(rt.fs.create_as(&me, path, true, true, 1) && rt.fs.write_as(&me, path, 0, false, bytes, 1).is_ok());
+    }
+    assert!(rt.fs.mkdir_as(&me, "/data/notes.d").is_ok() && rt.fs.create_as(&me, "/data/notes.d/one", true, true, 1));
+    assert!(fb::data::sync(&mut rt.fs));
+    let look = |rt: &fb::Runtime, path: &str| rt.fs.look(&me, path).map(|s| s.size);
+    // The bridge faults on the lookup, is back at once and goes on writing.
+    b.borrow_mut().fault_next = true;
+    assert_eq!(look(&rt, "/data/notes.list"), Err(proto::EIO));
+    b.borrow_mut().fault_next = true;
+    assert_eq!(rt.fs.names(&me, "/data/notes.d"), Err(proto::EIO));
+    assert!(fb::data::kept());
+    assert_eq!((look(&rt, "/data/notes.list"), look(&rt, "/data/notes.none")), (Ok(11), Err(ENOENT)));
+    assert_eq!(rt.fs.names(&me, "/data/notes.d"), Ok(vec![("one".into(), false)]));
+    // A commit fails, and Storage mounts the volume again: nothing more is
+    // kept until the restart, but the files are there.
+    assert!(rt.fs.write_as(&me, "/data/notes.other", 0, false, b"2", 2).is_ok());
+    let disk = crate::storage::disk().expect("a disk");
+    disk.fail_at(Some(0));
+    assert!(!fb::data::sync(&mut rt.fs));
+    disk.fail_at(None);
+    assert!(look(&rt, "/data/notes.list").is_err_and(|e| e != ENOENT));
+    assert!(!fb::data::kept());
+    assert_eq!(look(&rt, "/data/notes.list"), Err(proto::EIO));
+    assert!(!fb::data::absent(&me, "/data/notes.list"));
+    for folder in ["/data", "/data/notes.d"] {
+        assert_eq!(rt.fs.names(&me, folder), Err(proto::EIO), "{folder}");
+    }
+    // Nor is a file taken that would be gone at the restart.
+    assert!(!rt.fs.create_as(&me, "/data/notes.new", true, true, 3));
+    fb::power_cut(&b, &mut rt);
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes.list", 0, 64).as_deref(), Some(&b"all of them"[..]));
+}
+
 #[test]
 fn the_bridge_relays_only_what_the_runtime_still_asks_of_storage() {
     // phone(): the volume key request at boot went through RELAY.
@@ -474,6 +514,87 @@ fn check_quota(extra_blocks: usize) {
     rt.fs.resize_as(&me, path, 11, 4).unwrap();
     fb::restart(&b, &mut rt);
     assert_eq!(rt.fs.read_at_as(&me, path, 0, 20), Some(vec![3; 11]));
+}
+
+/// statfs() of /data says what the app itself may still store: it goes down
+/// as the app writes, says nothing of another app's use, is what a write
+/// then finds, and comes back when the app removes its files.
+#[test]
+fn statfs_says_what_the_app_may_still_store() {
+    use crate::filebridge::fs::{statfs64, Space};
+    // A disk of 1 GiB, as the Mac's Preview has.
+    let (mut rt, b) = fb::phone_with(2048 * 1024, vec![notes(), weather(), settings()]);
+    let (me, other) = (rt.who(0, "/data"), rt.who(1, "/data"));
+    let start = fb::data::statfs(&me).unwrap();
+    assert!(start.free > 0 && start.free < start.blocks / 3, "a quarter of the volume: {start:?}");
+    assert!(start.files_free > 0 && start.files_free < start.files);
+    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes.d"), Ok(()));
+    let path = "/data/notes.d/book.part";
+    let bits = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
+    let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, path, bits, 1) else { panic!("open") };
+    let w = fb::data::hwrite(h, 0, false, &vec![7; 1 << 20], 1).unwrap();
+    assert_eq!(w.count, 1 << 20);
+    let after = fb::data::statfs(&me).unwrap();
+    assert!((256..264).contains(&(start.free - after.free)), "{start:?} {after:?}");
+    assert_eq!(start.files_free - after.files_free, 2, "the folder and the file");
+    assert_eq!(fb::data::statfs(&other).unwrap(), start, "another app's quota is its own");
+    // Write what it says there is room for: all but the pointer blocks fits,
+    // then nothing does.
+    let mut end = w.end;
+    let error = loop {
+        match fb::data::hwrite(h, end, false, &vec![9; 1 << 20], 2) {
+            Ok(w) => end = w.end,
+            Err(e) => break e,
+        }
+    };
+    let (said, fitted) = (after.free as u64 * 4096, end - w.end);
+    assert_eq!(error, -122);
+    assert!(fitted <= said && said - fitted < said / 100, "said {said}, took {fitted}");
+    // (The last block may be one that would need a pointer block beside it.)
+    assert!(fb::data::statfs(&me).unwrap().free <= 1);
+    fb::data::hclose(h);
+    assert_eq!(rt.fs.unlink_as(&me, path, false), Ok(()));
+    assert_eq!(rt.fs.unlink_as(&me, "/data/notes.d", true), Ok(()));
+    assert_eq!(fb::data::statfs(&me).unwrap(), start, "removed: the room is back");
+    // A bridge that faulted answers EIO once, then as before.
+    b.borrow_mut().fault_next = true;
+    assert_eq!(fb::data::statfs(&me), Err(proto::EIO));
+    assert_eq!(fb::data::statfs(&me).unwrap(), start);
+    // As a program reads it: struct statfs64.
+    let s = statfs64(Space { blocks: 5, free: 4, files: 3, files_free: 2 });
+    let wide = |at: usize| u64::from_le_bytes(s[at..at + 8].try_into().unwrap());
+    let word = |at: usize| u32::from_le_bytes(s[at..at + 4].try_into().unwrap());
+    assert_eq!([8, 16, 24, 32, 40].map(wide), [5, 4, 4, 3, 2]);
+    assert_eq!([4, 56, 60].map(word), [4096, 255, 4096]);
+}
+
+/// An open file moved from /data to /tmp is still Storage's: its writes go
+/// there and use up the app's quota, so fstatfs() tells of that room, by the
+/// handle and not by the new name. statfs() of the new name, a copy in
+/// memory, does not.
+#[test]
+fn fstatfs_of_an_open_file_moved_to_tmp_tells_of_the_volume_it_is_on() {
+    let (mut rt, _b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data");
+    let (from, to) = ("/data/notes.part", "/tmp/notes.part");
+    let bits = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
+    let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, from, bits, 1) else { panic!("open") };
+    assert_eq!(fb::data::hwrite(h, 0, false, &[7; 8192], 1).map(|w| w.end), Ok(8192));
+    let before = rt.fs.space_as(&me, Some(h), from).unwrap();
+    assert!(before.blocks > 0 && before.free > 0, "{before:?}");
+    assert_eq!(rt.fs.rename_as(&me, from, to), Ok(()));
+    let moved = rt.fs.space_as(&me, Some(h), to).unwrap();
+    assert_eq!((moved.blocks, moved.free), (before.blocks, before.free), "the open file still holds its blocks");
+    // Its writes go to Storage and not to the copy, and the figure follows.
+    assert_eq!(fb::data::hwrite(h, 8192, false, &[8; 4 * 4096], 2).map(|w| w.end), Ok(8192 + 4 * 4096));
+    assert_eq!(rt.fs.space_as(&me, Some(h), to).unwrap().free, before.free - 4);
+    assert_eq!(rt.fs.stat_as(&me, to).unwrap().size, 8192);
+    // By name: /tmp is in memory, /data the app's quota.
+    assert_eq!(rt.fs.space_as(&me, None, to), Ok(fb::fs::Space::default()));
+    assert_eq!(rt.fs.space_as(&me, None, "/data").unwrap().free, before.free - 4);
+    // The last close frees it, the two blocks held at `before` included.
+    fb::data::hclose(h);
+    assert_eq!(rt.fs.space_as(&me, None, "/data").unwrap().free, before.free + 2);
 }
 
 /// An app's files are on the volume and nowhere else: the bridge holds

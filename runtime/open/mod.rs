@@ -13,6 +13,7 @@ pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.
 #[path = "../arch/mod.rs"]
 pub mod arch;
+pub mod confine;
 pub mod contain;
 pub mod appstore;
 pub mod bundle;
@@ -46,6 +47,7 @@ mod location;
 pub mod frames;
 pub mod fs;
 pub mod fileops;
+pub mod tmpquota;
 /// The files apps see by path (fs.rs here, /data in the file bridge on AArch64).
 pub mod vfs;
 pub use vfs::{Files, Who};
@@ -65,6 +67,8 @@ pub mod btremote;
 pub use btremote::{btlink, hci};
 pub mod heap;
 pub mod inflate;
+#[cfg(all(moto_board, target_arch = "aarch64"))]
+mod pure_initfs;
 pub mod iov;
 pub mod names;
 // Open apps' sockets and the resolver: on AArch64 in the network bridge
@@ -403,6 +407,8 @@ pub struct App {
     pub sig: signal::Proc<syscall::CloseOnExec>,
     /// Opted into multi-touch slot events (`MT_DOWN`/`MOVE`/`UP`) via /dev/violet/sys.
     pub multitouch: bool,
+    /// It gave up everything but its memory and its first three descriptors (confine.rs).
+    pub confined: bool,
 }
 
 impl App {
@@ -430,6 +436,8 @@ pub struct Runtime {
     untypeds: Vec<u32>,
     /// The capability policy: the image's manifests and the user's answers (manifest.rs).
     pub book: manifest::Book,
+    /// What each app keeps in /tmp.
+    pub tmp: tmpquota::Quota,
     /// Runtime has put this process in front.
     pub focused: bool,
     /// The app on screen while focused; None shows the app list.
@@ -654,7 +662,38 @@ impl Runtime {
         }
         let mut image: &'static [u8] =
             unsafe { core::slice::from_raw_parts(sys::INITFS as *const u8, sys::INITFS_BYTES) };
-        // The handset's image is compressed: "VGZ1", the gzip length, the gzip.
+        // Only AArch64 Pure needs a dictionary spanning multiple executables.
+        #[cfg(all(moto_board, target_arch = "aarch64"))]
+        let expected_image = if image.starts_with(pure_initfs::MAGIC) {
+            let archive = pure_initfs::Image::parse(image).map_err(|e| {
+                log!("file system image: {}", e);
+                -1
+            })?;
+            let pages = archive.size.div_ceil(sys::PAGE);
+            if pages > pool.app_pages {
+                log!("image too large for the app pool");
+                return Err(-1);
+            }
+            let Some(base) = memory::image(pages) else {
+                log!("no room to unpack the {} byte file system image", archive.size);
+                return Err(-1);
+            };
+            pool.app_pages -= pages;
+            // As with gzip, the process manager has reserved these pages
+            // for the image. No app can map them.
+            let dest = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, archive.size) };
+            let start = sys::now_ns();
+            archive.unpack(dest).map_err(|e| {
+                log!("file system image: {}", e);
+                -1
+            })?;
+            image = dest;
+            log!("unpacked VLZ1: {} KiB in {} ms", image.len() >> 10, (sys::now_ns() - start) / 1_000_000);
+            Some(archive.sha256)
+        } else {
+            None
+        };
+        // Older Pure and other handset images: "VGZ1", the gzip length, the gzip.
         if &image[..4] == b"VGZ1" {
             let packed_len = u32::from_le_bytes(image[4..8].try_into().unwrap()) as usize;
             let packed = &image[8..(8 + packed_len).min(image.len())];
@@ -685,6 +724,11 @@ impl Runtime {
         // the heaps below and the unpacked image above. Until this, none.
         memory::seal();
         let base_os_digest = sentinel::sha256(image);
+        #[cfg(all(moto_board, target_arch = "aarch64"))]
+        if expected_image.is_some_and(|expected| expected != base_os_digest.as_slice()) {
+            log!("file system image: wrong VLZ1 digest");
+            return Err(-1);
+        }
         let mut fs = Files::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
@@ -764,6 +808,7 @@ impl Runtime {
             home_tried: false,
             untypeds,
             book,
+            tmp: tmpquota::Quota::new(),
             focused: false,
             foreground: None,
             shell: device::Shell::default(),
@@ -806,7 +851,7 @@ impl Runtime {
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
             twin: twin::TwinState::new(),
-            wifi: wifi::Wifi::default(),
+            wifi: wifi::Wifi::boot(),
             location: location::Location::default(),
             night: night::Night::default(),
             frames: frames::Frames::default(),
@@ -833,6 +878,7 @@ impl Runtime {
         self.fs.with(sysui::incident::FILE, |bytes| self.incidents.restore(bytes));
         btlink::data_ready();
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
+        self.store.camera_mapped = self.camera;
         self.book = manifest::Book::load(&mut self.fs);
         self.overlay_load();
         self.twin_load();
@@ -1331,6 +1377,7 @@ impl Runtime {
             sig: signal::Proc::new(0),
             warm: false,
             multitouch: false,
+            confined: false,
         };
         for _ in 0..3 {
             app.fds.push(Some(Rc::new(RefCell::new(device::OpenFile::new(device::Kind::Log, 2)))));
@@ -2619,18 +2666,23 @@ impl Runtime {
             }
             return;
         }
+        // The response replaces the consumed name. Publish the status
+        // and bounded text before acknowledging this request.
+        let reply = |text: &str, limit: usize, status: u32| unsafe {
+            for n in 0..limit {
+                (control as *mut u8).add(24 + n).write_volatile(text.as_bytes().get(n).copied().unwrap_or(0));
+            }
+            control.add(2).write_volatile(status);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            control.add(1).write_volatile(commit);
+        };
         // A bounded, read-only response on the existing owner-enabled mailbox.
         if let Some(package) = name.strip_prefix("bundle-digest/") {
             let answer = if offset == 0 && len == 0 && appstore::valid_name(package) {
                 self.store.bundle_digest(package)
             } else { String::from("error invalid bundle query") };
-            unsafe {
-                for n in 0..96 { (control as *mut u8).add(24+n).write_volatile(answer.as_bytes().get(n).copied().unwrap_or(0)); }
-                control.add(3).write_volatile(0x56444947); // VDIG, response at byte 24
-                control.add(2).write_volatile(0);
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
+            unsafe { control.add(3).write_volatile(0x56444947); } // VDIG
+            reply(&answer, 96, 0);
             return;
         }
         // Developer USB push of a VBDL1 RO app bundle: streams 64 KiB blocks directly
@@ -2642,6 +2694,20 @@ impl Runtime {
             };
             let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
             let slice = if len == 0 { &[][..] } else { data };
+            // Checkout Preview can use the legacy mailbox when the command
+            // ring is offline. Reject a space conflict before streaming the
+            // remaining blocks. Old hosts treat any nonzero status as failure.
+            #[cfg(not(any(moto_board, fogona_board)))]
+            if offset == 0 {
+                if let Ok(header) = bundle::parse_header(slice) {
+                    if let Err(e @ appstore::InstallError::Space { .. }) =
+                        self.store.preflight_bundle(self.fs.local(), app_name, header.total_size)
+                    {
+                        reply(&e.message(), 192, 0x56535043); // VSPC
+                        return;
+                    }
+                }
+            }
             let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
                 Ok(true) => {
                     self.finish_app_change(app_name, false);
@@ -2753,6 +2819,9 @@ impl Runtime {
         let t0 = sys::now_ns();
         if flushed {
             self.stats.step(3, t0.wrapping_sub(w));
+        }
+        if trusted_ui::opened() {
+            self.wifi.sync_power(&mut self.fs, t0);
         }
         self.wifi.tick(&self.fs, t0, timesync::wall_ns(t0) / 1_000_000_000);
         #[cfg(fogona_board)]
@@ -3985,6 +4054,7 @@ fn boot() -> &'static mut Runtime {
     let inventory = request(GET, INVENTORY, 0);
     rt.audio = inventory.op == OK && inventory.value & (1 << AUDIO_COMPONENT) != 0;
     rt.camera = inventory.op == OK && inventory.value & (1 << CAMERA_COMPONENT) != 0;
+    rt.store.camera_mapped = rt.camera;
     rt.fp = inventory.op == OK && inventory.value & (1 << 30) != 0;
     if gpu::probe() {
         log!("gpu: /dev/dri/renderD128 ready");
