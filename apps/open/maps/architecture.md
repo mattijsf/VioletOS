@@ -13,7 +13,7 @@ shapes on one side of the screen and leave the other side blank.
 On the first coverage miss, Maps explains that OpenFreeMap sees the IP
 address and the area being viewed. **Stay offline** keeps downloads off.
 **Online maps…** reopens the same choice. Only **Go online** lets Maps
-check network permission and start a worker, even when VioletOS grants
+check network permission and fetch tiles, even when VioletOS grants
 internet access automatically and Maps already has a location fix.
 
 Maps stores only the choice in its private file `/data/maps.openfreemap`.
@@ -43,3 +43,23 @@ Atlas ground. The existing pixel cache, renderer and five styles draw it.
 The foreground view owns the reply. A newer view can reuse overlapping
 geometry, but an obsolete reply cannot replace the map. Leaving Maps
 retires the view.
+
+## Reopening a viewed area
+
+After the owner chooses **Go online** or **Stay offline**, the same
+worker can read saved tiles outside installed coverage. **Stay offline**
+skips the network permission check. A denied system grant also leaves
+saved tiles readable. Neither path contacts OpenFreeMap. Compass cannot
+read the tiles or the consent file.
+
+Maps stores up to 48 compressed responses in private files under
+`/data/maps.ofm*`, capped at 32 MiB plus one temporary replacement.
+Each header records the tile coordinates, provider revision, expiry
+and recency. A rename publishes a complete replacement. The worker
+rebuilds the index from headers on first use and inflates one tile at
+a time. Expired and corrupt entries count as misses.
+
+A complete saved view needs no metadata request. On a partial hit the
+worker uses a single provider revision so roads align at tile edges.
+Only responses with a usable cache lifetime are saved. Eviction or
+expiry can leave gaps when viewing a place offline.

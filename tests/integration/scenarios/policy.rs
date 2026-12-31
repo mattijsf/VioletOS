@@ -325,7 +325,7 @@ fn image_apps_get_what_their_manifests_declare() {
 }
 
 #[test]
-fn maps_respects_network_consent_and_compass_stays_offline() {
+fn maps_keeps_viewed_tiles_private_and_compass_has_no_network() {
     // Exercise the prompt with automatic internet access turned off.
     let mut w = World::boot(Image::new()
         .file("/data/.auto-internet", b"off")
@@ -345,14 +345,24 @@ fn maps_respects_network_consent_and_compass_stays_offline() {
     let mut app = w.app(maps);
     let fd = app.socket(AF_INET, SOCK_STREAM).unwrap();
     app.close(fd).unwrap();
+    app.write_file("/data/maps.ofm-new", b"private tile").unwrap();
+    app.rename("/data/maps.ofm-new", "/data/maps.ofm0").unwrap();
+    app.write_file("/tmp/.faceplate-target", b"chosen point").unwrap();
+
+    // Revoking network access must leave previously viewed tiles usable.
     assert_eq!(w.rt.consent_set("maps", Cap::Net, "deny"), "ok\n");
     assert_eq!(w.app(maps).sys("consent net"), "deny");
     assert_eq!(w.app(maps).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert_eq!(w.app(maps).read_file("/data/maps.ofm0").unwrap(), b"private tile");
     w.front(None);
     let compass = w.open_app("compass");
-    assert_eq!(w.app(compass).read_file(choice), Err(ENOENT));
-    assert!(HIDDEN.contains(&w.app(compass).write_file(choice, b"online").unwrap_err()));
-    assert_eq!(w.app(compass).socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    let mut dial = w.app(compass);
+    assert_eq!(dial.read_file(choice), Err(ENOENT));
+    assert!(HIDDEN.contains(&dial.write_file(choice, b"online").unwrap_err()));
+    assert_eq!(dial.socket(AF_INET, SOCK_STREAM), Err(EACCES));
+    assert!(HIDDEN.contains(&dial.read_file("/data/maps.ofm0").unwrap_err()));
+    assert!(HIDDEN.contains(&dial.write_file("/data/maps.ofm0", b"other").unwrap_err()));
+    assert_eq!(dial.read_file("/tmp/.faceplate-target").unwrap(), b"chosen point");
 }
 
 #[test]

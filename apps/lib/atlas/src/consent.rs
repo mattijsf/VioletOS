@@ -43,6 +43,10 @@ impl Consent {
         self.choice == Choice::Online
     }
 
+    pub fn decided(&self) -> bool {
+        matches!(self.choice, Choice::Online | Choice::Offline)
+    }
+
     pub fn choose(&mut self, action: Action) {
         let (choice, value) = match action {
             Action::Review => {

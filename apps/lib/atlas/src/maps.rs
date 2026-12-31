@@ -447,7 +447,7 @@ impl Maps {
 
     pub fn status(&self) -> &'static str {
         if let Some(online) = &self.online {
-            if !self.consent.allowed() && self.ground.is_empty() { return "No offline map here"; }
+            if !self.consent.allowed() && self.ground.is_empty() && online.wake().is_none() { return "No offline map here"; }
             return online.status;
         }
         match self.location {
@@ -648,12 +648,12 @@ impl Maps {
             self.load();
         }
         let cam = self.camera();
-        if self.consent.allowed() && self.touch.is_none() && self.glide.is_none()
+        if self.consent.decided() && self.touch.is_none() && self.glide.is_none()
             && !self.vx.motion.moving() && !self.vy.motion.moving() && !self.lz.motion.moving()
         {
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
                 let before = online.status;
-                if let Some(ground) = online.update(origin, cam, now) {
+                if let Some(ground) = online.update(origin, cam, now, self.consent.allowed()) {
                     self.ground = Arc::new(ground);
                     self.tiles = None;
                     moving = true;
@@ -708,7 +708,7 @@ impl Maps {
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
         keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake))
-            .chain(self.online.as_ref().filter(|_| self.consent.allowed()).and_then(Online::wake)).min()
+            .chain(self.online.as_ref().filter(|_| self.consent.decided()).and_then(Online::wake)).min()
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -1330,7 +1330,7 @@ impl Maps {
                     && y < self.tray_top() && self.consent.hit(self.online.is_some(), x, y) == Some(action)
                 {
                     self.last_tap = None;
-                    if let (Action::Offline, Some(online)) = (action, &mut self.online) {
+                    if let Some(online) = &mut self.online {
                         online.pause();
                     }
                     self.consent.choose(action);
@@ -1587,6 +1587,14 @@ mod tests {
         assert_eq!(maps.online.as_ref().unwrap().status, "");
         tap(&mut maps, 220., 152.);
         assert!(Consent::open(file.clone()).allowed());
+        // The outstanding offline lookup may still be retiring. A denial
+        // is final for this view only after checking the saved tiles.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while maps.online.as_ref().unwrap().wake().is_some() {
+            assert!(Instant::now() < deadline, "saved tile lookup did not finish");
+            std::thread::yield_now();
+            maps.advance(Instant::now());
+        }
         assert_eq!(maps.status(), "Network access is off", "the host has no OS grant");
         maps.stand(HOME);
         maps.advance(at);

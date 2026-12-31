@@ -10,6 +10,7 @@ mod ground;
 mod interface;
 mod maps;
 mod online;
+mod saved;
 mod vector;
 mod sheets;
 mod tiles;
