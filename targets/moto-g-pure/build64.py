@@ -270,7 +270,7 @@ def build(out, stock_path, probe_stage=None):
                    REPO / "platform/sel4/board/watchdog.c", REPO / "platform/sel4/board/watch.c", board_spi,
                    loader_dir / "strings.c"]:
         obj = out / ("component-" + source.name + ".o")
-        run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
+        run(violet_arch.service_c(common) + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
         shims.append(obj)
     packages.components(REPO, out, cc, common, incs, rustc, shims, None, selected, HERE / "emmc.rs", "moto")
 
@@ -322,7 +322,7 @@ def build(out, stock_path, probe_stage=None):
     verified = [str(out / "verify-crypto.o"), str(build_crypto(REPO, out, common)[1])]
     (out / "loader.json").write_text(json.dumps({"defines": defines, "cc": str(cc), "verified": verified}) + "\n")
 
-    # The open apps for aarch64 Linux (the handset's set), gzip in the ramdisk.
+    # The open apps for aarch64 Linux (the handset's set), VLZ1 in the ramdisk.
     from build_initfs import main as build_initfs, HANDSET_SKIP
     build_initfs(out / "initfs.cpio", bundle_python=True, compress=True, skip=HANDSET_SKIP, arch=ARCH, board="pure")
     sys.path.insert(0, str(HERE))

@@ -40,8 +40,12 @@ impl Fs {
         self.stat(path)
     }
     #[inline]
-    pub fn list_as(&self, _: &Who, path: &str) -> Vec<(String, bool)> {
-        self.list(path)
+    pub fn look(&self, _: &Who, path: &str) -> Result<Stat, i32> {
+        self.stat(path).ok_or(super::syscall::ENOENT)
+    }
+    #[inline]
+    pub fn names(&self, _: &Who, path: &str) -> Result<Vec<(String, bool)>, i32> {
+        Ok(self.list(path))
     }
     #[inline]
     pub fn mkdir_as(&mut self, _: &Who, path: &str) -> Result<(), i32> {
@@ -71,6 +75,11 @@ impl Fs {
     pub fn read_at_as(&self, _: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
         self.read_at(path, offset, len)
     }
+    /// /data is held in memory here: its room is not known.
+    #[inline]
+    pub fn space_as(&self, _: &Who, _stored: Option<u64>, _path: &str) -> Result<super::fs::Space, i32> {
+        Ok(super::fs::Space::default())
+    }
     #[inline]
     pub fn mark_twin_dirty(&mut self) {}
     #[inline]
@@ -94,7 +103,7 @@ pub use bridged::*;
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 mod bridged {
     use super::super::data;
-    use super::super::fs::{Fs, Stat, S_IFDIR, S_IFMT};
+    use super::super::fs::{Fs, Space, Stat, S_IFDIR, S_IFMT};
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -257,6 +266,14 @@ mod bridged {
         pub fn stat_as(&self, who: &Who, path: &str) -> Option<Stat> {
             if bridged(path) { data::stat(who, path) } else { self.local.stat(path) }
         }
+        /// `stat_as` for a call that says why it failed: ENOENT only if there is no such file.
+        pub fn look(&self, who: &Who, path: &str) -> Result<Stat, i32> {
+            if bridged(path) { data::look(who, path) } else { self.local.stat(path).ok_or(ENOENT) }
+        }
+        /// All the names in a folder; an error if they could not all be read.
+        pub fn names(&self, who: &Who, path: &str) -> Result<Vec<(String, bool)>, i32> {
+            if bridged(path) { data::list_checked(who, path).ok_or(data::proto::EIO) } else { Ok(self.local.list(path)) }
+        }
         pub fn list_as(&self, who: &Who, path: &str) -> Vec<(String, bool)> {
             if bridged(path) { data::list(who, path) } else { self.local.list(path) }
         }
@@ -300,6 +317,14 @@ mod bridged {
                 self.note_mutation(to);
             }
             res
+        }
+        /// The room where a file is, for statfs() and fstatfs(): under /data
+        /// what the app may still store, elsewhere not known (in memory).
+        /// `stored` is an open file's handle in Storage. It says where the
+        /// file is whatever its path became: a rename to /tmp copies the
+        /// file, and the open one goes on in Storage.
+        pub fn space_as(&self, who: &Who, stored: Option<u64>, path: &str) -> Result<Space, i32> {
+            if stored.is_some() || bridged(path) { data::statfs(who) } else { Ok(Space::default()) }
         }
         pub fn create_as(&mut self, who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
             let ok = if bridged(path) { data::create(who, path, create, truncate, now) } else { self.local.create(path, create, truncate, now) };

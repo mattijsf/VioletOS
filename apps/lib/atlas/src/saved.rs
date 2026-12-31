@@ -132,10 +132,6 @@ impl Store {
     }
     // A provider release can change midway through a journey. Choose the
     // most complete still-usable edition, never mosaic two different dates.
-    pub fn best(&self, tiles: &[Tile]) -> Option<String> {
-        self.better_than(tiles, 0)
-    }
-
     // Some live tiles may exist only in memory (no-store, disk full).
     // Only switch editions when saved coverage actually improves the view.
     pub fn better_than(&self, tiles: &[Tile], visible: usize) -> Option<String> {
@@ -152,8 +148,6 @@ impl Store {
             .filter(|(_, n)| *n > visible)
             .map(|(r, _)| r.clone())
     }
-    // The scheduler probes individual tiles frequently. A different,
-    // newer edition in the same slot index must not hide an exact match.
     pub fn contains(&self, tile: Tile, rev: Option<&str>) -> bool {
         self.index(tile, rev).is_some()
     }
@@ -163,14 +157,14 @@ impl Store {
             .iter()
             .position(|v| v.tile == tile && rev.is_none_or(|r| r == v.revision) && time < v.expires)
     }
-    pub fn read(&mut self, tile: Tile, rev: Option<&str>) -> Option<(&[u8], String)> {
+    pub fn read(&mut self, tile: Tile, rev: Option<&str>) -> Option<(&[u8], &str)> {
         let i = self.index(tile, rev)?;
         let item = &self.items[i];
         let file = fs::File::open(self.path(item.slot)).ok()?;
         let body = self.scratch.read(file, item.size)?;
         self.clock += 1;
         self.items[i].used = self.clock;
-        Some((body, self.items[i].revision.clone()))
+        Some((body, self.items[i].revision.as_str()))
     }
     pub fn put(
         &mut self,
@@ -240,23 +234,9 @@ impl Store {
         });
         Ok(())
     }
-    #[cfg(test)]
-    pub fn clear(&mut self) -> bool {
-        self.items.clear();
-        let mut ok = true;
-        for path in (0..SLOTS)
-            .map(|i| self.path(i))
-            .chain([self.dir.join("maps.ofm-new")])
-        {
-            if let Err(e) = fs::remove_file(path) {
-                ok &= e.kind() == std::io::ErrorKind::NotFound
-            }
-        }
-        ok
-    }
 }
 #[test]
-fn restart_revision_eviction_corruption_and_clear() {
+fn restart_revision_eviction_and_corruption() {
     let dir = std::env::temp_dir().join(format!("atlas-saved-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let mut store = Store::open(dir.clone());
@@ -266,19 +246,18 @@ fn restart_revision_eviction_corruption_and_clear() {
             .unwrap()
     }
     let mut store = Store::open(dir.clone());
-    assert!(store.read(Tile(14, 0, 0), None).is_none());
+    assert!(store.read(Tile(14, 0, 0), Some("test")).is_none());
     let t = Tile(14, 1, 0);
     assert!(store.read(t, Some("old")).is_none());
-    assert_eq!(store.read(t, None).unwrap().0, b"tile");
+    assert_eq!(store.read(t, Some("test")).unwrap().0, b"tile");
     fs::write(store.path(1), b"bad").unwrap();
-    assert!(store.read(t, None).is_none());
+    assert!(store.read(t, Some("test")).is_none());
     let pair = [Tile(14, 21, 0), Tile(14, 22, 0)];
     store.put(pair[0], "v2", now() + 600, b"next").unwrap();
-    assert_eq!(store.best(&pair).as_deref(), Some("test"));
+    assert_eq!(store.better_than(&pair, 0).as_deref(), Some("test"));
     store.put(pair[1], "v2", now() + 600, b"next").unwrap();
-    assert_eq!(store.best(&pair).as_deref(), Some("v2"));
-    assert!(store.clear());
-    fs::remove_dir(dir).unwrap();
+    assert_eq!(store.better_than(&pair, 0).as_deref(), Some("v2"));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -292,15 +271,14 @@ fn fallback_requires_better_coverage_from_a_single_unexpired_version() {
     store.put(tiles[0], "v2", until, b"new").unwrap();
     store.put(tiles[1], "v2", 0, b"expired").unwrap();
     store.put(tiles[2], "v3", until, b"other").unwrap();
-    assert!(store.contains(tiles[0], Some("v1")));
-    assert!(store.contains(tiles[0], Some("v2")));
-    assert!(!store.contains(tiles[1], None));
+    assert!(store.read(tiles[0], Some("v1")).is_some());
+    assert!(store.read(tiles[0], Some("v2")).is_some());
+    assert!(store.read(tiles[1], Some("v2")).is_none());
     assert_eq!(store.better_than(&tiles, 1), None);
     store.put(tiles[1], "v1", until, b"old").unwrap();
     assert_eq!(store.better_than(&tiles, 1).as_deref(), Some("v1"));
     assert_eq!(store.better_than(&tiles, 2), None);
-    assert!(store.clear());
-    fs::remove_dir(dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

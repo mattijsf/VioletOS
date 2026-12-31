@@ -460,14 +460,6 @@ pub mod camera {
     pub fn want(on: bool) {
         unsafe { PAGE.write_volatile(on as u32) }
     }
-    pub fn facing() -> u32 {
-        get(1)
-    }
-    pub fn flip() -> u32 {
-        let next = if get(1) == 0 { 1 } else { 0 };
-        unsafe { PAGE.add(1).write_volatile(next) };
-        next
-    }
     /// An app has the camera on (the band's CAM).
     pub fn wanted() -> bool {
         get(0) != 0
@@ -945,7 +937,16 @@ impl Runtime {
         let standalone = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1");
         let running = (0..MAX_APPS).any(|n| self.started_from(n, super::appstore::INSTALLER));
         if super::lifecycle::start_agent(agent, paired, standalone, running) {
-            self.agent_behind();
+            // Only the first handset boot or an unfinished setup goes straight to Agent.
+            let setup = standalone && cfg!(any(moto_board, fogona_board)) && !paired
+                && self.fs.stat("/data/agent.openai-session").is_none()
+                && (self.fs.stat("/data/agent").is_none()
+                    || self.fs.with("/data/agent.setup", |d| d == b"pending").unwrap_or(false));
+            if self.agent_behind() && setup {
+                if let Some(i) = (0..MAX_APPS).find(|&n| self.started_from(n, super::appstore::INSTALLER)) {
+                    self.set_foreground(Some(i));
+                }
+            }
         }
     }
     /// The agent runs, behind whatever is in front: it is started if it did not. False: it cannot be.
@@ -2645,6 +2646,13 @@ impl Runtime {
     /// Handle a `/dev/violet/sys` line, returning raw bytes (used for binary
     /// `twin-apps read` chunks while delegating all text commands to `system`).
     pub(super) fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        // A process that gave up its powers asks nothing more; one that wants to needs none.
+        if self.apps[i].as_ref().is_some_and(|a| a.confined) {
+            return b"error confined\n".to_vec();
+        }
+        if line.trim() == "confine" {
+            return if self.confine(i) { b"ok\n".to_vec() } else { b"error holds more than pipes\n".to_vec() };
+        }
         let mut words = line.split_whitespace();
         if words.next() == Some("twin-apps") && words.next() == Some("read") {
             if self.sys_refused(i, line).is_some() || !self.is_image_installer(i) {
@@ -2762,8 +2770,8 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
-                    // (whether this board's Radio drives a controller at all: off is not the same as not there)
-                    (" here=", cfg!(any(moto_board, fogona_board)) as u64),
+                    // An off controller is present. A bring-up image can omit the service.
+                    (" here=", cfg!(all(any(moto_board, fogona_board), not(no_bluetooth))) as u64),
                 ]);
                 s.push('\n');
                 s
@@ -2857,7 +2865,13 @@ impl Runtime {
                 }
                 // (`front before`: what one came from, so that the agent can step aside to it when a person wants it
                 // looked at; the picture itself is the paired agent's look at the glass: `screenshot display paired`)
-                let front = if words.next() == Some("before") {
+                let mode = words.next();
+                // Home publishes its tiles after presenting the first frame.
+                if mode == Some("home-ready") {
+                    let home = self.foreground.and_then(|f| self.apps[f].as_ref()).is_some_and(|a| a.name == "home");
+                    return String::from(if home && self.fs.with(HOME_TILES, |d| !d.is_empty()) == Some(true) { "ok ready\n" } else { "pending\n" });
+                }
+                let front = if mode == Some("before") {
                     let was = self.shell.before.and_then(|(n, pid)| self.apps[n].as_ref().filter(|a| a.pid == pid && Some(n) != self.foreground));
                     match was {
                         Some(a) => a.name.as_str(),
@@ -2976,6 +2990,14 @@ impl Runtime {
                 } else if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     String::from("error the open apps are not on screen\n")
                 } else {
+                    if words.clone().next() == Some("phone") {
+                        words.next();
+                        let target = words.next();
+                        if !self.phone_screen_allowed() || !self.foreground.and_then(|f| self.apps[f].as_ref())
+                            .is_some_and(|a| Some(a.name.as_str()) == target) {
+                            return String::from("error revoked\n");
+                        }
+                    }
                     self.sys_gesture(words)
                 }
             }
@@ -3064,7 +3086,10 @@ impl Runtime {
             Some("diary") if words.next().is_none() => self.diary_text(),
             // Refresh cannot install or launch anything. Require the immutable
             // Store, without asking for install permission just to browse.
+            Some("store-target") if self.is_trusted_installer(i) => self.store.target_info(self.fs.local()),
+            Some("store-fit") if self.image_store(i) => self.store.store_query(self.fs.local(), words),
             Some("store-status") if self.image_store(i) => self.store.status(),
+            Some("store-artifacts") if self.image_store(i) => self.store.artifacts(),
             Some("store-verdicts") if self.image_store(i) => match self.sys_store_verdicts(&mut words) {
                 Ok(()) => String::from("ok\n"),
                 Err(e) => err_line(e),
@@ -3323,6 +3348,18 @@ impl Runtime {
                     _ => String::from("error not allowed\n"),
                 }
             }
+            Some("radios") => {
+                let set = match (words.next(), words.next(), words.next()) {
+                    (None, None, None) => None,
+                    (Some(name @ ("wifi" | "bluetooth")), Some(state @ ("on" | "off")), None) => Some((name, state == "on")),
+                    _ => return String::from("error usage: radios [wifi|bluetooth on|off]\n"),
+                };
+                let bt = cfg!(any(moto_board, fogona_board)).then(super::hci::up);
+                match self.wifi.switches(set, bt) {
+                    Some((wifi, bluetooth)) => alloc::format!("wifi={wifi} bluetooth={bluetooth}\n"),
+                    None => String::from("error radio unavailable or busy\n"),
+                }
+            }
             Some("wifi") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 if admin && words.clone().eq(["saved"]) {
@@ -3352,21 +3389,6 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
-            Some("camera") => {
-                if self.foreground != Some(i) {
-                    String::from("error not in front\n")
-                } else {
-                    let val = match words.next() {
-                        Some("flip") => camera::flip(),
-                        Some("facing") => camera::facing(),
-                        _ => return String::from("error unknown\n"),
-                    };
-                    let mut s = String::new();
-                    super::appstore::push_u64(&mut s, u64::from(val));
-                    s.push('\n');
-                    s
-                }
-            }
             Some("top") => self.top_command(i, line),
             Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
@@ -3930,8 +3952,7 @@ impl Runtime {
             let requester = self.apps[i].as_ref().unwrap().pid;
             return self.screenshot_display(requester, words);
         }
-        // Per-app and one-shot Agent screen approvals are retired: screen capture is governed
-        // solely by Settings > Agent > Allow screen access via `screenshot display paired <key>`.
+        // Both routes use Settings > Agent > Allow screen access.
         let _ = self.fs.unlink("/tmp/.agent-screen", false);
         super::trusted_ui::screen_share_revoke();
         String::from("error denied\n")
@@ -4565,7 +4586,7 @@ impl Runtime {
                 let digest = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
                 let provenance = super::appstore::Provenance::parse(publisher, repository, release, version, commit, digest, slots)
                     .ok_or("invalid protected release details")?;
-                let candidate = self.store.prepare_release(&mut super::data::AppWindow, name, total_len, provenance)?;
+                let candidate = self.store.prepare_release(self.fs.local(), &mut super::data::AppWindow, name, total_len, provenance)?;
                 self.protected_release_consent(i, &candidate)?;
                 self.reap_protected_owner(name);
                 self.store.commit_release(self.fs.local_mut(), &mut super::data::AppWindow, candidate, now)?;

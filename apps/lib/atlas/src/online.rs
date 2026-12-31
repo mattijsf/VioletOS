@@ -25,10 +25,6 @@ enum Issue {
     Unavailable,
     SessionLimit,
     Unsupported,
-    DetailLimit,
-    InvalidData,
-    Storage,
-    Worker,
 }
 
 struct Pending {
@@ -48,8 +44,16 @@ pub struct Online {
 }
 
 impl Online {
-    pub fn loading(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.net)
+    /// Retire the worker without blocking on its current GET. Reuse its
+    /// byte count and geometry if the user later opts back in.
+    pub fn pause(&mut self) {
+        if let Some(job) = &mut self.pending {
+            job.active = None;
+        }
+        self.interest.lock().unwrap().set(vec![]);
+        self.view.clear();
+        self.retry = None;
+        self.status = "";
     }
 
     pub fn wake(&self) -> Option<Instant> {
@@ -62,7 +66,13 @@ impl Online {
 
     /// One worker at a time. If the camera moved, ignore its old view but
     /// retain any overlapping geometry. Dropping Maps stops further requests.
-    pub fn update(&mut self, origin: Point, cam: Camera, now: Instant) -> Option<Ground> {
+    pub fn update(
+        &mut self,
+        origin: Point,
+        cam: Camera,
+        now: Instant,
+        allowed: bool,
+    ) -> Option<Ground> {
         if self.retry.is_some_and(|at| now < at) {
             return None;
         }
@@ -70,7 +80,7 @@ impl Online {
         let mut tiles = vector::visible(origin, cam);
         tiles.sort();
         if let Some(job) = &mut self.pending {
-            if tiles != self.view {
+            if job.active.is_some() && tiles != self.view {
                 job.active = None;
                 self.interest.lock().unwrap().set(tiles.clone());
             }
@@ -91,7 +101,7 @@ impl Online {
                 if result.is_some() {
                     self.status = "";
                 } else if !net {
-                    self.status = "No saved map here";
+                    self.status = "Network access is off";
                 } else if self.source.as_ref().is_some_and(Source::exhausted) {
                     self.status = "Map data limit reached";
                 } else {
@@ -110,21 +120,32 @@ impl Online {
         if tiles == self.view {
             return None;
         }
-        let net = match violet::sys("consent net").trim() {
-            "allow" => true,
-            "pending" => {
-                self.status = "Waiting for network permission";
-                self.retry = Some(now + Duration::from_millis(250));
-                return None;
-            }
-            _ => false,
-        };
+        // Staying offline still allows a disk lookup. Only an explicit
+        // opt-in can trigger the system prompt or give the worker a GET.
+        let net = allowed
+            && match violet::sys("consent net").trim() {
+                "allow" => true,
+                "pending" => {
+                    self.status = "Waiting for network permission";
+                    self.retry = Some(now + Duration::from_millis(250));
+                    return None;
+                }
+                _ => false,
+            };
+        self.start(origin, tiles, now, net);
+        None
+    }
+
+    fn start(&mut self, origin: Point, tiles: Vec<Tile>, now: Instant, net: bool) {
         let (send, reply) = mpsc::channel();
         let active = Arc::new(());
         let client = Arc::downgrade(&active);
         self.view = tiles.clone();
         let interest = self.interest.clone();
-        interest.lock().unwrap().set(tiles.clone());
+        interest
+            .lock()
+            .unwrap()
+            .set(if net { tiles.clone() } else { vec![] });
         let source = self.source.take();
         if std::thread::Builder::new()
             .name("online maps".into())
@@ -143,19 +164,18 @@ impl Online {
             self.status = if net {
                 "Loading from OpenFreeMap…"
             } else {
-                "Checking saved map…"
+                ""
             };
         } else {
             self.status = "Online map unavailable";
             self.view.clear();
             self.retry = Some(now + Duration::from_secs(30));
         }
-        None
     }
 }
 
 impl Drop for Online {
     fn drop(&mut self) {
-        self.interest.lock().unwrap().set(vec![]);
+        self.pause();
     }
 }

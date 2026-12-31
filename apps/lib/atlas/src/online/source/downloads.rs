@@ -51,7 +51,11 @@ impl Downloads {
                 .spawn(move || loop {
                     let work = jobs.lock().unwrap().recv();
                     let Ok(work) = work else { break };
-                    let response = fetch(&work);
+                    let response = if work.token.cancelled() {
+                        Err(std::io::Error::other("transfer cancelled"))
+                    } else {
+                        fetch(&work)
+                    };
                     if done.send((work, response)).is_err() {
                         break;
                     }

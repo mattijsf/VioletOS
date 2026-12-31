@@ -377,6 +377,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     retain_symbols = symbols.enabled()
     if volatile_storage and (target != "fogona" or os.environ.get("VIOLET_RELEASE") != "0"):
         raise SystemExit("Volatile storage is only for development trials on the Play.")
+    common = violet_arch.service_c(common)
     common_mapped = list(common) + c_remap + [f for f in symbols.c_flags() if f not in common]
     # The C libraries (BearSSL, hostap, lwIP) and their glue are optimized as one
     # program when a service is linked: 14 KB less in the Moto G Pure's Radio.
@@ -617,6 +618,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             # The shared runtime must fit its fixed package window on QEMU and
             # both handsets. Use the handset's existing instruction outlining.
             *(["-Cllvm-args=--enable-machine-outliner=always", "-Cllvm-args=--machine-outliner-reruns=2", "-Cllvm-args=--enable-linkonceodr-outlining"] if arch == "aarch64" and (name == "open" or target == "fogona" and name in ("radio", "display", "bluetooth", "storage")) else []),
+            # Keep Preview's two install transports in the fixed Open window.
+            # Merge identical functions and outline repeated IR before machine outlining.
+            *(["-Cllvm-args=--enable-merge-functions", "-Cllvm-args=--ir-outliner", "-Cllvm-args=--enable-linkonceodr-ir-outlining"] if arch == "aarch64" and target == "qemu" and name == "open" else []),
             # A component is under 1 MiB (package_window), so one instruction reaches
             # any of its addresses instead of two. Not the handsets' Radio, whose
             # private RAM is linked at 0x02800000.
@@ -708,7 +712,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         fogona_radio = bool(radio_objects) and name == "radio"
         moto_radio = (target == "moto" and name == "radio") or fogona_radio
         version = int(test_versions.get(name, item.get("version", 1)))
-        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch)
+        abi = radio_abi(5 if fogona_radio else 4, arch) if moto_radio else package_abi(item["id"], arch, target)
         if target == "moto" and name == "touch":
             abi = touch_assets_abi(arch)
         extra_hashes = []
@@ -741,6 +745,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + f'\nASSERT(SIZEOF(.bss) <= {(0x100000 if fogona_radio else 0x30000):#x}, "Radio private RAM exceeded")\n'
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
+        fold_identical = arch == "aarch64" and (target == "fogona" or (target == "qemu" and name == "open"))
         comp_digest = hashlib.sha256(json.dumps({
             "v": 5,
             "name": name,
@@ -756,7 +761,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "rustc_ver": rustc_ver,
             "cc_ver": cc_ver,
             "ld_ver": ld_ver,
-            "fold_identical": target == "fogona" and arch == "aarch64",
+            "fold_identical": fold_identical,
             "flags": [_norm_tok(x) for x in rustc_cmd if not str(x).startswith("--emit=dep-info=")],
             "common": [_norm_tok(x) for x in common_mapped + incs],
             "library": [_norm_tok(x) for x in library],
@@ -897,7 +902,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([
                 ld_path,
                 "--gc-sections",
-                *(["--icf=all"] if target == "fogona" and arch == "aarch64" else []),
+                *(["--icf=all"] if fold_identical else []),
                 *link_flags(arch),
                 "-T",
                 link_script,
@@ -912,6 +917,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             ], env=env_snapshot)
             if name == "gpu" and arch == "aarch64" and page_frames(elf.read_bytes()):
                 raise SystemExit(f"gpu: a function's frame takes a page or more of its two-page stack: {page_frames(elf.read_bytes())}")
+            # The services with C that keeps arrays on its stack (runtime/stack_guard.h).
+            if arch == "aarch64" and tls_objects and name in ("radio", "bluetooth", "open") and not violet_arch.guarded_calls(elf.read_bytes()):
+                raise SystemExit(f"{name}: none of its C checks its stack: an object was built without violet_arch.service_c")
             code_size, image = package_image(elf.read_bytes(), 0x02800000 if moto_radio else None)
             word = code_word(code_size)
             if "entry" in item:

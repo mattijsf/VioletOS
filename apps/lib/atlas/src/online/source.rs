@@ -21,7 +21,7 @@ use violet::{http, location::Point};
 const BASE: &str = "https://tiles.openfreemap.org/planet";
 const CAP: usize = 32 << 20;
 const HEADERS: &[(&str, &str)] = &[("User-Agent", "VioletOS-Maps/1.0")];
-type Fetch = fn(&str, usize) -> std::io::Result<http::Response>;
+type Fetch = Box<dyn FnMut(&str, usize) -> std::io::Result<http::Response> + Send>;
 fn https(url: &str, limit: usize) -> std::io::Result<http::Response> {
     http::request_with_limit("GET", url, HEADERS, &[], limit)
 }
@@ -30,6 +30,7 @@ fn revision(data: &[u8]) -> Option<String> {
     if doc["maxzoom"] != 14 || doc["minzoom"] != 0 {
         return None;
     }
+    // Never follow a host or path supplied by metadata.
     let rev = doc["tiles"][0]
         .as_str()?
         .strip_prefix(BASE)?
@@ -40,6 +41,7 @@ fn revision(data: &[u8]) -> Option<String> {
         && rev.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
     .then(|| rev.to_owned())
 }
+
 fn expiry(r: &http::Response) -> Option<u64> {
     let mut seconds = None;
     for (_, v) in r
@@ -49,11 +51,15 @@ fn expiry(r: &http::Response) -> Option<u64> {
     {
         for part in v.split(',') {
             let p = part.trim().to_ascii_lowercase();
-            if matches!(p.as_str(), "no-store" | "no-cache" | "must-revalidate") {
+            let directive = p.split('=').next()?.trim();
+            if matches!(directive, "no-store" | "no-cache" | "must-revalidate") {
                 return None;
             }
-            if let Some(s) = p.strip_prefix("max-age=") {
-                seconds = s.parse::<u64>().ok()
+            if directive == "max-age" {
+                if seconds.is_some() {
+                    return None;
+                }
+                seconds = Some(p.split_once('=')?.1.trim().parse::<u64>().ok()?)
             }
         }
     }
@@ -85,7 +91,7 @@ impl Source {
         Self {
             pieces: vec![],
             downloads: Downloads::start(interest, download),
-            fetch: https,
+            fetch: Box::new(https),
             store: Store::open("/data".into()),
             revision: None,
             retry: Instant::now(),
@@ -164,7 +170,7 @@ impl Source {
         eligible: impl Fn(&Tile) -> bool,
     ) -> Option<http::Response> {
         let tile = *queue.first()?;
-        if self.paused() {
+        if !current() || self.paused() {
             return None;
         }
         if let Some(pool) = &self.downloads {
@@ -202,7 +208,40 @@ impl Source {
         net: bool,
         current: impl Fn() -> bool,
     ) -> Option<Ground> {
-        let cached = self.store.best(tiles);
+        if !current() {
+            return None;
+        }
+        let cached = self.store.better_than(tiles, 0);
+        // Prefer saved data when it covers the view. A damaged payload
+        // can still leave holes even when all of the headers were present.
+        let mut fallback = None;
+        if let Some(rev) = cached.as_deref() {
+            if !net
+                || !self
+                    .revision
+                    .as_ref()
+                    .is_some_and(|(r, t)| r == rev && t.elapsed() < Duration::from_secs(3600))
+            {
+                self.revision = None;
+                fallback = self.assemble(origin, tiles, false, &current, cached.clone());
+            }
+        }
+        let count = fallback.as_ref().map_or(0, |g| g.parts.len());
+        if !net || count == tiles.len() || !current() {
+            return fallback;
+        }
+        let live = self.assemble(origin, tiles, true, &current, None);
+        live.filter(|g| g.parts.len() >= count).or(fallback)
+    }
+
+    fn assemble(
+        &mut self,
+        origin: Point,
+        tiles: &[Tile],
+        net: bool,
+        current: &dyn Fn() -> bool,
+        cached: Option<String>,
+    ) -> Option<Ground> {
         let covered = cached
             .as_deref()
             .is_some_and(|r| tiles.iter().all(|t| self.store.contains(*t, Some(r))));
@@ -238,7 +277,7 @@ impl Source {
             }
         }
         while current() && !queue.is_empty() {
-            let response = self.request(&mut queue, rev, &current, |_| true);
+            let response = self.request(&mut queue, rev, current, |_| true);
             let tile = queue.remove(0);
             let Some(response) = response else { continue };
             let Some(scene) = vector::decode(tile, &response.body) else {

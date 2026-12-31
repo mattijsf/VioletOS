@@ -909,6 +909,9 @@ impl Runtime {
             let state = if st().agent_paired == Some(true) { "1|idle|0" } else { "0|unpaired|0" };
             self.ephemeral_settings.insert(String::from("agent.ui"), String::from(state));
         }
+        if self.power.lock_tip.visible(now) {
+            v_flags |= LOCK_TIP;
+        }
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
         if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
             let battery = super::request(GET, POWER, 0);
@@ -1425,9 +1428,9 @@ impl Runtime {
             .apps[i]
             .as_ref()
             .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_authentic_layer(path, &a.digest)));
-        let is = |p: &str| image && path == p;
-        let (home, settings, agent) = (is(super::HOME_APP), is(super::wifi::SETTINGS_APP), is(super::appstore::INSTALLER));
-        let edge = is(super::device::topedge::APP);
+        let own = if image { path.strip_prefix("/apps/").map_or(0, sysui::own) } else { 0 };
+        let is = |app: u16| own & app != 0;
+        let (home, settings, agent, edge) = (is(sysui::HOME_), is(sysui::SETTINGS), is(sysui::AGENT), is(sysui::EDGE));
         let covered = covers();
         sysui::Caller {
             front: self.focused && self.foreground == Some(i) && !covered,
@@ -1435,9 +1438,10 @@ impl Runtime {
             opener: home || agent || edge,
             settings,
             home,
-            store: is(super::STORE_APP),
+            store: is(sysui::STORE),
             edge,
             usb: st().usb,
+            own,
             locked: locked(),
             covered,
         }
