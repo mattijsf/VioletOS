@@ -1078,7 +1078,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
         run([
             ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
-            *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None or audio_firmware is not None else []),
+            # DMA window tables contain absolute pointers even without the radio.
+            f"--defsym=fogona_loader_base={FOGONA_ABL_KERNEL_BASE:#x}",
             "loader-head.o", "loader-main.o", *loader_objects, "loader-payload.o", "-o", "loader.elf",
         ])
         run([objcopy, "-O", "binary", "loader.elf", "Image"])
