@@ -143,7 +143,7 @@ def check_capacity(api, serial, report, release_size):
             raise repair.RepairError(f'Insufficient or conflicting Fastboot/GPT capacity for {name}.')
 
 
-def populate(serial, out, firmware, *, apply=False, approved=None, release_size=None):
+def populate(serial, out, firmware, *, apply=False, approved=None, release_size=None, guided=False, expected_stock_b=False):
     images = repair.factory_images(firmware, include_boot=True).copy()
     stock = {'boot_a': images.pop('boot')}
     stock.update({part + '_a': images[part] for part in repair.AUXILIARY})
@@ -152,37 +152,58 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     with repair.device_lock(serial):
         before = repair.probe(api, serial, out / 'before', images, verify_slots=('active',),
-                              backup_names=PEERS + tuple(part + '_b' for part in images), slot_map=True)
+                              ranges=stock if guided else {},
+                              backup_names=PEERS + tuple(part + '_b' for part in images)
+                              + (('boot_b',) if guided else ()), slot_map=True)
         require_unused_storage(before)
         require_switchable(before)
-        peers = peer_images(out / 'before', before)
-        torn = torn_copies(out / 'before', before, {**peers, **{part + '_b': image for part, image in images.items()}})
-        pending, ranges = plan_factory(before, images, torn)
-        blank = [name for name in peers if before['backups'][name]['all_zero'] or name in torn]
-        ranges.update({name: torn.get(name, bytes(len(data))) if name in blank else data
-                       for name, data in peers.items()})
-        source = {name: images[name[:-2]] for name in pending}
-        source.update({name: recover.trim(peers[name]) for name in blank})
-        # A small image first, so an unbootable B is marked open before any long write can be cut.
-        # abl goes last. Without it neither Motorola nor Violet can select B.
-        pending = sorted(blank + pending, key=lambda name: (name == 'abl_b', len(source[name])))
+        stock_b = guided and not before['backups']['boot_b']['all_zero']
+        if apply and stock_b != expected_stock_b:
+            raise repair.RepairError('Stock boot B changed since preview. Start a new plan.')
+        if stock_b:
+            import fogona_stock_b
+            repair.require_unattempted(serial)
+            source, ranges = fogona_stock_b.plan(out / 'before', before, images)
+            pending = sorted(source, key=lambda name: (name == 'abl_b', len(source[name])))
+            if apply and approved is None:
+                raise repair.RepairError('Preview stock B setup before applying.')
+        else:
+            peers = peer_images(out / 'before', before)
+            torn = torn_copies(out / 'before', before, {**peers, **{part + '_b': image for part, image in images.items()}})
+            pending, ranges = plan_factory(before, images, torn)
+            blank = [name for name in peers if before['backups'][name]['all_zero'] or name in torn]
+            ranges.update({name: torn.get(name, bytes(len(data))) if name in blank else data
+                           for name, data in peers.items()})
+            source = {name: images[name[:-2]] for name in pending}
+            source.update({name: recover.trim(peers[name]) for name in blank})
+            # A small image first, so an unbootable B is marked open before any long write can be cut.
+            # abl goes last. Without it neither Motorola nor Violet can select B.
+            pending = sorted(blank + pending, key=lambda name: (name == 'abl_b', len(source[name])))
         if release_size is not None:
             check_capacity(api, serial, before, release_size)
         if approved is not None and not set(pending) <= set(approved):
-            raise repair.RepairError('New blank destinations since preview. Review a fresh stock plan.')
+            raise repair.RepairError('New destinations since preview. Review a fresh stock plan.')
         ranges.update(stock)
         state = before['fastboot']
-        checked = repair.probe(api, serial, out / 'prewrite', images, ranges=ranges,
-                               verify_slots=('active',))
-        require_unused_storage(checked)
-        if checked['fastboot'] != state or geometry(checked) != geometry(before):
-            raise repair.RepairError('Handset state changed during factory preflight.')
-        if 'a' not in checked.get('firmware_verified', []) or not set(ranges) <= set(checked.get('verified_ranges', [])):
-            raise repair.RepairError('Incomplete factory preflight readback.')
+        if stock_b:
+            # One live session read every byte of the destinations, separately
+            # verified stock A and checked the slot map. Never reuse a preview.
+            if not set(stock) <= set(before['verified_ranges']):
+                raise repair.RepairError('Incomplete stock A verification.')
+        else:
+            checked = repair.probe(api, serial, out / 'prewrite', images, ranges=ranges,
+                                   verify_slots=('active',))
+            require_unused_storage(checked)
+            if checked['fastboot'] != state or geometry(checked) != geometry(before):
+                raise repair.RepairError('Handset state changed during factory preflight.')
+            if 'a' not in checked.get('firmware_verified', []) or not set(ranges) <= set(checked.get('verified_ranges', [])):
+                raise repair.RepairError('Incomplete factory preflight readback.')
         # A fresh complete comparison precedes all writes, including dry-run plans.
         plan = {'serial': serial, 'active_fallback': 'a', 'target': 'b',
                 'factory_zip_sha256': repair.FACTORY_SHA256, 'partitions': pending,
                 'applied': False, 'readback_verified': False}
+        if stock_b:
+            plan['stock_b'] = 'RETUS -2'
         plan_path = out / 'factory-plan.json'
         plan_path.write_text(json.dumps(plan, indent=2) + '\n')
         if not apply:

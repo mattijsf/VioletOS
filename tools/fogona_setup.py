@@ -27,7 +27,7 @@ OWN_GUIDE = 'docs/fogona-factory-and-repair.md#unused-stock-on-the-june-2025-bui
 SCHEMA = 2  # 1 left B's modem, DSP and other slotted partitions blank
 HELP = {
     'plan': 'Start with unlocked stock Android A in bootloader Fastboot. Read-only preview.',
-    'populate': 'Review factory-plan.json. Writes only verified blank B firmware.',
+    'populate': 'Review factory-plan.json. Writes only approved B firmware.',
     'check-volume': 'Inspect both Android lpdump layouts. Allocate and verify violetdata ONLY. '
                     'Return to bootloader Fastboot before claiming userdata.',
     'trial': 'STOP for owner authorization. The separate v2 claim destroys Android user data. '
@@ -35,7 +35,7 @@ HELP = {
     'provision': 'Confirm the RAM trial reached Home. Enable USB access, supply --support-location, and preinstall the local Agent support kit.',
     'install-a': 'Confirm RAM trial passed. This replaces Android boot_a with the verified signed release.',
     'restart-a': 'Confirm the first stored A boot passed. Verify A and reboot normally.',
-    'install-b': 'Confirm the second A boot passed. Install the same release into blank boot_b and select B once.',
+    'install-b': 'Confirm the second A boot passed. Install the same release into verified boot_b and select B once.',
     'restart-b': 'Confirm the first stored B boot passed. Verify both marks and reboot normally.',
     'check': 'Confirm the second B boot passed. Verify both installed images and successful marks.',
     'acceptance': 'HOLD for signed Settings updates both ways and operator evidence. See docs/fogona-acceptance.md.',
@@ -89,7 +89,7 @@ def checkpoint(path, state):
 
 
 def audit(api, serial, out, images, boot_a, boot_b=None, *, release_size, active='a', volume=False,
-          after_write=False, switching=False, resuming=None, own=False, blank=False):
+          after_write=False, switching=False, resuming=None, own=False, blank=False, prior_boot=None):
     """Recheck the entire stock cohort, fallback and destination in one RAM session.
 
     own means images are this phone's saved A, so the modem, DSP and other copies are
@@ -102,8 +102,10 @@ def audit(api, serial, out, images, boot_a, boot_b=None, *, release_size, active
         ranges['boot_a'] = boot_a
     if boot_b is not None:
         ranges['boot_b'] = boot_b
+    elif prior_boot is not None and (not resuming or resuming[0] != 'b'):
+        ranges['boot_b'] = prior_boot
     report = repair.probe(api, serial, out, images, ranges=ranges, verify_slots=('a',) if blank else ('a', 'b'),
-                          blank_b=not own and boot_b is None and (resuming is None or resuming[0] == 'a'), slot_map=switching,
+                          blank_b=not own and prior_boot is None and boot_b is None and (resuming is None or resuming[0] == 'a'), slot_map=switching,
                           backup_names=(factory.PEERS if switching else ())
                           + (('boot_' + resuming[0],) if resuming else ()), b_may_close=blank)
     if own and any(p['blocks'] != recover.BLOCKS[p['name'][:-2]] for p in report['parts'] + report['extras']):
@@ -213,10 +215,10 @@ def own_b_step(args, out, image, state, mark):
         api.fastboot('-s', serial, 'reboot')
 
 
-def boot_step(args, out, image, mark, resuming=None, stock=None):
+def boot_step(args, out, image, mark, resuming=None, stock=None, prior_boot=None):
     step, serial = args.step, args.serial
     images = own_images(args.out, stock) if stock else repair.factory_images(args.firmware, include_boot=True)
-    scope = dict(own=bool(stock), blank=bool(stock) and step != 'restart-b')
+    scope = dict(prior_boot=prior_boot, own=bool(stock), blank=bool(stock) and step != 'restart-b')
     api = repair.installer()
     with repair.device_lock(serial):
         stock_a = step in ('check-volume', 'trial', 'install-a')
@@ -233,6 +235,7 @@ def boot_step(args, out, image, mark, resuming=None, stock=None):
                          active='b' if step == 'restart-b' else 'a', volume=step == 'check-volume',
                          switching=step == 'install-b',
                          resuming=(step[-1], image, images['boot']) if resuming and step == 'install-a'
+                         else ('b', image, prior_boot) if resuming and prior_boot is not None
                          else (step[-1], image) if resuming else None, **scope)
         if step == 'check-volume':
             return
@@ -357,9 +360,15 @@ def advance(args):
         print(out / 'plan.json', 'A is authentic', repair.JUNE_BUILD, 'and B is blank.')
     elif args.step in ('plan', 'populate'):
         plan = factory.populate(args.serial, out, args.firmware, apply=args.apply,
-                                approved=state.get('approved'), release_size=len(image))
+                                approved=state.get('approved'), release_size=len(image),
+                                guided=True, expected_stock_b=bool(state.get('stock_b')))
         if args.apply and not (plan['applied'] and plan['readback_verified']):
             raise repair.RepairError('Missing firmware readback.')
+        state['stock_b'] = plan.get('stock_b')
+        if state['stock_b']:
+            print('Recognized inactive stock firmware:', state['stock_b'])
+        if state['stock_b'] and args.apply:
+            state['prior_b'] = out.name
         state['approved'] = plan['partitions']
         print(out / 'factory-plan.json', plan['partitions'])
     elif args.step == 'check':
@@ -376,7 +385,12 @@ def advance(args):
     else:
         out.mkdir(mode=0o700)
         resuming = 'activating' if state.get('activating') else state.get('writing') == args.step
-        boot_step(args, out, image, mark, resuming=resuming, stock=state.get('stock'))
+        prior_boot = None
+        if state.get('stock_b'):
+            import fogona_stock_b
+            prior_boot = (args.out / state['prior_b'] / 'before' / 'boot_b.before.bin').read_bytes()
+            fogona_stock_b.check_pin('boot_b', prior_boot)
+        boot_step(args, out, image, mark, resuming=resuming, stock=state.get('stock'), prior_boot=prior_boot)
         state.pop('writing', None)
         state.pop('activating', None)
     state['history'].append(dict(step=args.step, evidence=out.name, observed_boot=args.boot_passed))

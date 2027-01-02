@@ -726,5 +726,53 @@ class OwnFirmwareClosedByViolet(OwnFirmware):
     closes_b_at = 'boot'
 
 
+class RecognizedStockB(Fixture):
+    def setUp(self):
+        super().setUp()
+        import fogona_stock_b
+        for name in self.media:
+            if name.endswith('_b'):
+                self.media[name] = name.encode().ljust(8192, b'x')
+            if name.startswith('cmnlib'):
+                self.media[name] = bytes(8192)
+        pins = {k: recover.sha(v) for k, v in self.media.items() if not k.startswith('cmnlib')}
+        swap = patch.object(fogona_stock_b, 'PINS', pins)
+        swap.start()
+        self.addCleanup(swap.stop)
+
+    def test_known_stock_preserved_until_install(self):
+        boot = self.media['boot_b']
+        self.cli()
+        self.assertEqual(self.events, [])
+        self.media['boot_b'] = bytes(8192)
+        self.cli('--step', 'populate', '--apply', ok=False)
+        self.assertEqual(self.events, [])
+        self.media['boot_b'] = boot
+        self.cli('--step', 'populate', '--apply')
+        self.assertTrue(self.events)
+        self.assertTrue(all(k.endswith('_b') and k != 'boot_b' for k in self.events))
+        self.assertEqual(self.media['boot_b'], boot)
+        self.report.update(storage='legacy')
+        self.media['boot_b'] = bytes(8192)
+        self.cli('--step', 'check-volume', ok=False)
+        self.media['boot_b'] = boot
+        self.cli('--step', 'check-volume')
+        self.report.update(storage='dedicated', ownership='violet')
+        self.cli('--step', 'trial')
+        for step in ('install-a', 'restart-a', 'install-b'):
+            self.cli('--step', step, '--boot-passed',
+                     *(['--apply'] if step.startswith('install') else []))
+        self.assertEqual(self.events[-3:], ['boot_b', 'select-b', 'reboot'])
+
+    def test_changed_firmware_refused_even_after_preview(self):
+        self.cli()
+        for name in ('modem_b', 'boot_b', 'abl_b', 'modem_a', 'cmnlib_b'):
+            old = self.media[name]
+            self.media[name] = old[:-1] + b'!'
+            self.cli('--step', 'populate', '--apply', ok=False)
+            self.media[name] = old
+        self.assertEqual(self.events, [])
+
+
 if __name__ == '__main__':
     unittest.main()

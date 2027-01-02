@@ -97,9 +97,34 @@ slot and prior good image evidence before selecting only the known working slot.
 Motorola activation can be forced by a second attempt within 30 seconds. Stop on rejection.
 Run a fresh audit and complete the real boot and update checks below before clearing a unit.
 
+## Identifying stock firmware
+
+Use the same guided setup for a reset 64 GB RETUS phone with Android A on
+the pinned -21 build. Purchase history cannot identify the contents of B.
+The read-only plan detects a blank boot B or the exact Android -2 boot image
+left on an inactive B. A must already be successful, B must have no success
+mark, and there must be no Violet volume or ownership claim. This is not a
+procedure for converting arbitrary firmware to -21 or downgrading an Android
+phone. Never erase B to make it look unused.
+
+For recognized -2 stock, setup saves boot B and the other B partitions in
+the private evidence directory. It checks full partition sizes and hashes
+against the RETUS images, including padding. It requires the pinned modem,
+FSG, DSP, Bluetooth and logo on A. It permits each B destination to match
+its old -2 contents or its exact intended replacement. A partial write that
+matches neither needs recovery review. Unknown builds and modified images
+stop before writes. Do not select B manually.
+
+Review the printed plan before `--step populate --apply`. The same command
+as on blank stock now updates only the listed differing B firmware after a
+fresh comparison. Keep the saved files through acceptance. The old Android
+boot B is checked at each subsequent checkpoint and replaced only at
+`install-b`, after two successful starts from A. The storage, signed trial,
+physical checks and signed update requirements below still apply.
+
 ## New dedicated units
 
-Use **`./violet-moto setup`** for a newly unlocked, unused 64 GB XT2413-2 RETUS.
+Use **`./violet-moto setup`** for a reset 64 GB XT2413-2 RETUS with [recognized stock firmware](#identifying-stock-firmware).
 
 For a standard Phone + Mac image, supply the local factory `.vkit` as
 `--release-bundle`. It contains the signed OS and the pinned sign-in browser,
@@ -137,8 +162,7 @@ violet_stock_setup() {
 violet_stock_setup
 ```
 
-   **Older stock.** The steps below need the pinned release on A with a B that has never
-   started. For A on exactly `U1TF34.100-35-14` (June 2025), follow
+   **Older stock.** The default route needs the pinned release on A and blank or recognized inactive B. For A on exactly `U1TF34.100-35-14` (June 2025), follow
    [Unused stock on the June 2025 build](#unused-stock-on-the-june-2025-build) instead.
    Hold a unit on any other release. Do not take
    Android updates to reach the pinned build. They install to B and start it, which
@@ -147,13 +171,14 @@ violet_stock_setup
 2. The first call is a read-only plan. It checks the device, A against pinned
    stock boot, auxiliary images and firmware, and both boot capacities. It requires
    no logical Violet volume, no detected Violet ownership marker, completely
-   blank boot B and only blank or exact B firmware with zero padding. It also copies
+   blank boot B and only blank or exact B firmware with zero padding, or the
+   [recognized -2 layout](#identifying-stock-firmware). It also copies
    the modem, DSP and other slotted partitions from A for B, and checks that the
    partition tables allow a complete slot switch. These checks
    cannot establish ownership or prove the absence of old files. Stop for any
    uncertain history. Review the printed `factory-plan.json`. For approved
-   blank B firmware only, run `violet_stock_setup --step populate --apply`.
-   It rechecks the plan, writes only missing firmware and reads it back.
+   destinations only, run `violet_stock_setup --step populate --apply`.
+   It rechecks the plan, writes only listed firmware and reads it back.
    A remains Android. The OS boot partitions and storage are still untouched.
 
 3. Return to Android A and follow [logical allocation](../targets/moto-g-play-2024/README.md#storage)
@@ -183,7 +208,7 @@ violet_stock_setup
    boot, wait for a healthy mark. Record the result and return the same handset
    to bootloader Fastboot. `--boot-passed` records your observation. A successful
    diagnostic or injected touch cannot substitute for it. Only the first command
-   below replaces Android A. B stays blank until A has run twice from storage.
+   below replaces Android A. Boot B stays unchanged until A has run twice from storage.
 
 ```sh
 violet_stock_setup --step install-a --apply --boot-passed
