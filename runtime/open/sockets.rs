@@ -17,7 +17,7 @@ use super::loopback::{self, Listener, Lo};
 use super::names;
 use super::net;
 use super::sockaddr::{self, AF_INET, AF_INET6, AF_UNIX, LOOPBACK};
-use super::syscall::{Outcome, EAGAIN, EBADF, EFAULT, EINVAL, ENOSYS};
+use super::syscall::{Outcome, EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS};
 use super::vma::Va;
 use super::{Runtime, Wait};
 use alloc::collections::VecDeque;
@@ -389,16 +389,15 @@ impl Runtime {
         };
         let flags = 2 | if kind & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
         let cloexec = kind & 0o2000000 != 0; // SOCK_CLOEXEC
-        let q_ab = alloc::rc::Rc::new(core::cell::RefCell::new(VecDeque::new()));
-        let q_ba = alloc::rc::Rc::new(core::cell::RefCell::new(VecDeque::new()));
+        let (left, right) = super::rights::pair(&self.rights);
         let mut fa = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(a))), flags);
-        fa.unix_fds = Some((q_ab.clone(), q_ba.clone()));
+        fa.unix_fds = Some(left);
         let x = self.add_fd(i, fa);
         if x < 0 {
             return x;
         }
         let mut fb = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(b))), flags);
-        fb.unix_fds = Some((q_ba, q_ab));
+        fb.unix_fds = Some(right);
         let y = self.add_fd(i, fb);
         if y >= 0 && cloexec {
             self.set_cloexec(i, x, true);
@@ -920,7 +919,10 @@ impl Runtime {
         let Some(f) = self.socket_file(i, fd) else { return EBADF };
         let data = {
             let app = self.apps[i].as_mut().unwrap();
-            let mut v = alloc::vec![0u8; len.min(64 << 10) as usize];
+            let size = len.min(64 << 10) as usize;
+            let mut v = Vec::new();
+            if v.try_reserve_exact(size).is_err() { return ENOMEM; }
+            v.resize(size, 0);
             if !app.space.read(&mut self.k, &mut self.pool, buf, &mut v) {
                 return EFAULT;
             }
@@ -1113,10 +1115,33 @@ impl Runtime {
         super::cmsg::same_carrier(Some(&current), carrier).then_some(current)
     }
 
-    pub(super) fn push_unix_fds(sock: &super::FileRef, rights: Vec<super::FileRef>) {
-        if let Some((ref tx, _)) = sock.borrow().unix_fds {
-            tx.borrow_mut().push_back(rights);
+    /// Resolve the whole batch and reserve room before sending its payload.
+    fn message_rights(&mut self, i: usize, carrier: Option<&super::FileRef>, control: Va, len: u64, word: usize)
+        -> Result<Option<super::rights::Pending>, i32>
+    {
+        if len == 0 { return Ok(None); }
+        if control == 0 || len > (super::cmsg::SCM_MAX_FD * 24) as u64 {
+            return Err(EINVAL);
         }
+        let mut cb = Vec::new();
+        cb.try_reserve_exact(len as usize).map_err(|_| ENOMEM)?;
+        cb.resize(len as usize, 0);
+        if !self.app_bytes(i, control, &mut cb) {
+            return Err(EFAULT);
+        }
+        let fds = super::cmsg::decode_rights(word, &cb)?;
+        if fds.is_empty() { return Ok(None); }
+        let mut files = Vec::new();
+        files.try_reserve_exact(fds.len()).map_err(|_| ENOMEM)?;
+        for fd in fds {
+            files.push(self.file(i, fd).ok_or(EBADF)?);
+        }
+        let Some(sock) = carrier else { return Ok(None) };
+        let sock = sock.borrow();
+        let Some(end) = &sock.unix_fds else { return Ok(None) };
+        let pending = end.reserve(files)?;
+        pending.check()?;
+        Ok(Some(pending))
     }
 
     /// sendmsg and recvmsg: the address and the first buffer of the vector.
@@ -1125,52 +1150,24 @@ impl Runtime {
         // an AArch64 app's are 64-bit, their addresses whole.
         use super::arch::compat;
         let abi = super::arch::NATIVE;
-        let mut hb = alloc::vec![0u8; compat::msghdr_bytes(abi)];
-        let Some(h) = self.app_bytes(i, msg, &mut hb).then(|| compat::msghdr(abi, &hb)).flatten() else { return Done(EFAULT) };
+        let hb = &mut [0u8; 56][..compat::msghdr_bytes(abi)];
+        let Some(h) = self.app_bytes(i, msg, hb).then(|| compat::msghdr(abi, hb)).flatten() else { return Done(EFAULT) };
         let (name, iov) = (h.name, h.iov);
         let namelen = h.namelen;
         if self.is_packet(i, fd) { return self.packet_message(i, fd, msg, h, flags, send); }
         if h.iovlen == 0 {
             return Done(0);
         }
-        let mut vb = alloc::vec![0u8; compat::iovec_bytes(abi)];
-        let Some((base, len)) = self.app_bytes(i, iov, &mut vb).then(|| compat::iovec(abi, &vb, 0)).flatten() else { return Done(EFAULT) };
+        let vb = &mut [0u8; 16][..compat::iovec_bytes(abi)];
+        let Some((base, len)) = self.app_bytes(i, iov, vb).then(|| compat::iovec(abi, vb, 0)).flatten() else { return Done(EFAULT) };
         let len = len.min(u64::from(u32::MAX)) as u32;
         let w = abi.word_bytes() as Va;
         if send {
-            let mut rights: Vec<super::FileRef> = Vec::new();
             let carrier = self.socket_file(i, fd);
-            if h.controllen > 0 {
-                if h.control == 0 || h.controllen > (super::cmsg::SCM_MAX_FD * 24) as u64 {
-                    return Done(EINVAL);
-                }
-                let mut cb = alloc::vec![0u8; h.controllen as usize];
-                if !self.app_bytes(i, h.control, &mut cb) {
-                    return Done(EFAULT);
-                }
-                let fds = match super::cmsg::decode_rights(w as usize, &cb) {
-                    Ok(v) => v,
-                    Err(e) => return Done(e),
-                };
-                // The connection the descriptors travel on: its two queues.
-                let queues = carrier.as_ref().and_then(|s| s.borrow().unix_fds.clone());
-                for raw_fd in fds {
-                    let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
-                    if let Some((ctx, crx)) = queues.as_ref() {
-                        // An AF_UNIX socket may travel (Ladybird hands every new IPC
-                        // connection to the other process this way), but not into
-                        // its own connection: queued there, it would keep itself
-                        // alive (an Rc cycle Linux's garbage collector would find).
-                        if let Some((tx, rx)) = f.borrow().unix_fds.as_ref() {
-                            let same = |a: &super::device::FdQueue, b: &super::device::FdQueue| alloc::rc::Rc::ptr_eq(a, b);
-                            if same(tx, ctx) || same(tx, crx) || same(rx, ctx) || same(rx, crx) {
-                                return Done(EOPNOTSUPP);
-                            }
-                        }
-                        rights.push(f);
-                    }
-                }
-            }
+            let rights = match self.message_rights(i, carrier.as_ref(), h.control, h.controllen, w as usize) {
+                Ok(r) => r,
+                Err(e) => return Done(e),
+            };
             let to = if name != 0 {
                 match self.read_sockaddr(i, fd, name, namelen) {
                     Ok(a) => Some(a),
@@ -1180,30 +1177,43 @@ impl Runtime {
                 None
             };
             let r = self.send_call(i, fd, base, len, flags, to);
-            if !rights.is_empty() {
+            if let (Some(sock), Some(rights)) = (carrier, rights) {
                 // Sent to whoever holds the other end, of any app (channels.rs).
                 let _ = channels::passed_descriptor_unchecked(self.party(i));
-                if let Some(sock) = carrier {
-                    match r {
-                        Block(Wait::Send { fd, buf, len }, deadline) => {
-                            return Block(
-                                Wait::SendMsg {
-                                    fd,
-                                    carrier: alloc::rc::Rc::downgrade(&sock),
-                                    buf,
-                                    len,
-                                    rights,
-                                },
-                                deadline,
-                            );
-                        }
-                        Done(n) if n >= 0 => Self::push_unix_fds(&sock, rights),
-                        _ => {}
+                match r {
+                    Block(Wait::Send { fd, buf, len }, deadline) => {
+                        return Block(Wait::SendMsg {
+                            fd, carrier: alloc::rc::Rc::downgrade(&sock), buf, len,
+                            rights: alloc::rc::Rc::new(rights),
+                        }, deadline);
                     }
+                    Done(n) if n > 0 => rights.commit(),
+                    _ => {}
                 }
             }
             r
         } else {
+            // Reserve all descriptor and control storage before consuming bytes.
+            let cap = if h.control != 0 { h.controllen as usize } else { 0 };
+            let room = super::cmsg::max_fds(w as usize, cap);
+            let carrier = self.socket_file(i, fd);
+            let count = carrier.as_ref()
+                .and_then(|s| s.borrow().unix_fds.as_ref().map(|end| end.count(room)))
+                .unwrap_or(0);
+            let cloexec = flags & 0x4000_0000 != 0; // MSG_CMSG_CLOEXEC
+            let mut files = Vec::new();
+            let mut installed = Vec::new();
+            let mut encoded = Vec::new();
+            if count > 0 {
+                let app = self.apps[i].as_mut().unwrap();
+                let extra = count.min(super::limits::FDS.saturating_sub(app.fds.len()));
+                let size = super::cmsg::align_up(super::cmsg::header_len(w as usize) + 4 * count, w as usize);
+                if files.try_reserve_exact(count).is_err() || installed.try_reserve_exact(count).is_err()
+                    || encoded.try_reserve_exact(size).is_err() || app.fds.try_reserve(extra).is_err()
+                    || (cloexec && app.sig.cloexec.try_reserve(count).is_err()) {
+                    return Done(ENOMEM);
+                }
+            }
             // msg_namelen follows msg_name (a word); msg_controllen and
             // msg_flags are words 5 and 6 (AArch32), or at 40 and 48 (AArch64).
             let r = self.recv_call(i, fd, base, len, flags, name, if name != 0 { msg + w } else { 0 });
@@ -1212,7 +1222,6 @@ impl Runtime {
             }
             if let Done(k) = r {
                 if k >= 0 {
-                    let mut out_ctrl_len: u64 = 0;
                     let mut out_flags: u32 = 0;
                     // Descriptors go with the bytes they were sent with. The
                     // queue does not know where in the stream each batch was
@@ -1221,69 +1230,41 @@ impl Runtime {
                     // the rest wait for the next recvmsg. (Early is safe for
                     // a receiver that keeps a descriptor queue, as LibIPC
                     // does; late breaks the frame that needed them.)
-                    let cap = if h.control != 0 { h.controllen as usize } else { 0 };
-                    let room = super::cmsg::max_fds(w as usize, cap);
-                    let queued = self.socket_file(i, fd).and_then(|s| {
-                        let s = s.borrow();
-                        let (_, rx) = s.unix_fds.as_ref()?;
-                        let mut rx = rx.borrow_mut();
-                        let mut files: Vec<super::FileRef> = Vec::new();
-                        while let Some(mut batch) = rx.pop_front() {
-                            if files.len() + batch.len() > room && !files.is_empty() {
-                                rx.push_front(batch);
-                                break;
-                            }
-                            if files.len() + batch.len() > room {
-                                // A batch larger than the room: what fits now, the rest next time.
-                                let rest = batch.split_off(room - files.len());
-                                files.append(&mut batch);
-                                if !rest.is_empty() {
-                                    rx.push_front(rest);
-                                }
-                                break;
-                            }
-                            files.append(&mut batch);
-                        }
-                        (!files.is_empty()).then_some(files)
-                    });
-                    if let Some(files) = queued {
+                    if count > 0 {
+                        // This call holds the same open file throughout the read.
+                        let sock = carrier.as_ref().unwrap().borrow();
+                        sock.unix_fds.as_ref().unwrap().take(count, &mut files);
+                        drop(sock);
                         // Taken from whoever sent them, of any app (channels.rs).
                         let _ = channels::passed_descriptor_unchecked(self.party(i));
-                        let cloexec = flags & 0x4000_0000 != 0; // MSG_CMSG_CLOEXEC
-                        let mut installed = Vec::new();
-                        for f in files.iter().take(room) {
+                        for f in &files {
                             let new_fd = self.install_ref(i, f.clone(), 0);
                             if new_fd < 0 {
                                 break;
                             }
-                            if cloexec {
-                                self.set_cloexec(i, new_fd, true);
-                            }
+                            self.set_cloexec(i, new_fd, cloexec);
                             installed.push(new_fd);
                         }
-                        if installed.len() < files.len() {
+                        if installed.len() < count {
                             out_flags |= 8; // MSG_CTRUNC
                         }
-                        let encoded = super::cmsg::encode_rights(w as usize, &installed);
-                        let len = encoded.len().min(cap);
-                        if len > 0 {
-                            let app = self.apps[i].as_mut().unwrap();
-                            if !app.space.write(&mut self.k, &mut self.pool, h.control, &encoded[..len]) {
-                                for new_fd in installed {
-                                    app.fds[new_fd as usize] = None;
-                                }
-                                return Done(EFAULT);
-                            }
-                            out_ctrl_len = len as u64;
-                        }
+                        super::cmsg::encode_into(w as usize, &installed, &mut encoded);
                     }
+                    let len = encoded.len().min(cap);
+                    let out_ctrl_len = len as u64;
                     // msg_controllen (a word) and msg_flags just after it: one write.
                     let controllen = if w == 8 { 40 } else { 20 };
                     let mut out = [0u8; 12];
                     out[..w as usize].copy_from_slice(&out_ctrl_len.to_le_bytes()[..w as usize]);
                     out[w as usize..w as usize + 4].copy_from_slice(&out_flags.to_le_bytes());
-                    let app = self.apps[i].as_mut().unwrap();
-                    app.space.write(&mut self.k, &mut self.pool, msg + controllen, &out[..w as usize + 4]);
+                    if (len > 0 && !self.wr(i, h.control, &encoded[..len]))
+                        || !self.wr(i, msg + controllen, &out[..w as usize + 4]) {
+                        for new_fd in installed {
+                            self.set_cloexec(i, new_fd, false);
+                            self.apps[i].as_mut().unwrap().fds[new_fd as usize] = None;
+                        }
+                        return Done(EFAULT);
+                    }
                 }
             }
             r

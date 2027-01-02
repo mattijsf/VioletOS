@@ -46,6 +46,7 @@ pub fn decode_rights(word_bytes: usize, control: &[u8]) -> Result<Vec<i32>, i32>
         if payload.len() % 4 != 0 || fds.len() + payload.len() / 4 > SCM_MAX_FD {
             return Err(EINVAL);
         }
+        fds.try_reserve(payload.len() / 4).map_err(|_| -12)?; // ENOMEM
         for raw in payload.chunks_exact(4) {
             fds.push(i32::from_le_bytes(raw.try_into().unwrap()));
         }
@@ -76,25 +77,29 @@ pub fn same_carrier<T>(current: Option<&alloc::rc::Rc<T>>, carrier: &alloc::rc::
 /// Encode `fds` as a single `SOL_SOCKET` / `SCM_RIGHTS` control message.
 /// Returns the encoded bytes (empty if `fds` is empty).
 pub fn encode_rights(word_bytes: usize, fds: &[i32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(word_bytes, fds, &mut out);
+    out
+}
+
+/// The runtime reserves the output before consuming any stream bytes.
+pub fn encode_into(word_bytes: usize, fds: &[i32], out: &mut Vec<u8>) {
+    out.clear();
     if fds.is_empty() {
-        return Vec::new();
+        return;
     }
     let hdr = header_len(word_bytes);
     let cmsg_len = hdr + fds.len() * 4;
-    let padded = align_up(cmsg_len, word_bytes);
-    let mut out = alloc::vec![0u8; padded];
-    if word_bytes == 8 {
-        out[..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
-    } else {
-        out[..4].copy_from_slice(&(cmsg_len as u32).to_le_bytes());
+    // Write each field once into the reserved capacity. Only the final
+    // alignment padding needs zeroing, at most one word.
+    out.extend_from_slice(&(cmsg_len as u64).to_le_bytes()[..word_bytes]);
+    out.extend_from_slice(&SOL_SOCKET.to_le_bytes());
+    out.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
+    for fd in fds {
+        out.extend_from_slice(&fd.to_le_bytes());
     }
-    out[word_bytes..word_bytes + 4].copy_from_slice(&SOL_SOCKET.to_le_bytes());
-    out[word_bytes + 4..word_bytes + 8].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
-    for (k, &fd) in fds.iter().enumerate() {
-        let at = hdr + k * 4;
-        out[at..at + 4].copy_from_slice(&fd.to_le_bytes());
-    }
-    out
+    let padding = align_up(cmsg_len, word_bytes) - cmsg_len;
+    out.extend_from_slice(&[0; 8][..padding]);
 }
 
 #[cfg(test)]

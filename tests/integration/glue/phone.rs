@@ -110,6 +110,9 @@ pub mod nr {
     pub const EXECVE: u64 = 221;
     pub const GETPID: u64 = 172;
     pub const SOCKET: u64 = 198;
+    pub const SOCKETPAIR: u64 = 199;
+    pub const SENDMSG: u64 = 211;
+    pub const RECVMSG: u64 = 212;
     pub const BIND: u64 = 200;
     pub const LISTEN: u64 = 201;
     pub const CONNECT: u64 = 203;
@@ -416,4 +419,56 @@ crate::own_process!(an_app_has_its_own_tmp_until_it_ends, {
     assert!(p.rt.apps[notes].is_none(), "{}", p.log());
     assert!(p.rt.fs.local().stat("/tmp/.own/notes/draft").is_none() && !p.rt.fs.local().is_dir("/tmp/.own/notes"));
     assert!(p.rt.fs.local().stat("/tmp/.own/spy/draft").is_some());
+});
+
+// Pass a fresh IPC endpoint on an existing stream, as LibIPC does.
+crate::own_process!(unix_stream_passes_and_releases_descriptors, {
+    let mut p = Phone::boot(Image::new().app("notes", ""));
+    for _ in 0..4 {
+        p.pass();
+    }
+    let i = p.start("/apps/notes");
+    let at = p.scratch(i);
+    let pair = |p: &mut Phone| {
+        assert_eq!(p.call(i, nr::SOCKETPAIR, [1, 1, 0, at, 0, 0]), Some(0));
+        let fds = p.peek(i, at, 8);
+        (u32::from_le_bytes(fds[..4].try_into().unwrap()) as u64, u32::from_le_bytes(fds[4..].try_into().unwrap()) as u64)
+    };
+    let close = |p: &mut Phone, fd| assert_eq!(p.call(i, nr::CLOSE, [fd, 0, 0, 0, 0, 0]), Some(0));
+    let (iov, control, byte) = (at + 64, at + 80, at + 112);
+    let send = |p: &mut Phone, tx, fd| {
+        let header = [0, 0, iov, 1, control, 24, 0, 0, byte, 1];
+        p.poke(i, at, &header.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>());
+        p.poke(i, control, &rt::cmsg::encode_rights(8, &[fd as i32]));
+        p.poke(i, byte, b"x");
+        assert_eq!(p.call(i, nr::SENDMSG, [tx, at, 0, 0, 0, 0]), Some(1));
+    };
+    let baseline = p.rt.net.pipes.live();
+    let (tx, rx) = pair(&mut p);
+    let (pass, peer) = pair(&mut p);
+    send(&mut p, tx, pass);
+    close(&mut p, pass);
+    close(&mut p, tx);
+    p.poke(i, control, &[0; 24]);
+    assert_eq!(p.call(i, nr::RECVMSG, [rx, at, 0x4000_0000, 0, 0, 0]), Some(1));
+    let received = rt::cmsg::decode_rights(8, &p.peek(i, control, 24)).unwrap();
+    assert_eq!(received.len(), 1);
+    let fd = received[0] as u64;
+    assert_eq!(p.call(i, nr::FCNTL, [fd, 1, 0, 0, 0, 0]), Some(1)); // FD_CLOEXEC
+    p.poke(i, byte, b"y");
+    assert_eq!(p.call(i, nr::WRITE, [fd, byte, 1, 0, 0, 0]), Some(1));
+    assert_eq!(p.call(i, nr::READ, [peer, byte + 1, 1, 0, 0, 0]), Some(1));
+    assert_eq!(p.peek(i, byte + 1, 1), b"y");
+    close(&mut p, rx);
+    let (tx, rx) = pair(&mut p);
+    send(&mut p, tx, fd);
+    close(&mut p, fd);
+    close(&mut p, peer);
+    assert_eq!(p.rt.net.pipes.live(), baseline + 2);
+    close(&mut p, rx);
+    assert_eq!(p.rt.net.pipes.live(), baseline + 1);
+    let (other, _) = pair(&mut p);
+    send(&mut p, other, tx);
+    assert_eq!(p.call(i, nr::EXIT_GROUP, [0; 6]), None);
+    assert_eq!(p.rt.net.pipes.live(), baseline);
 });

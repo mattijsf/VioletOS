@@ -73,9 +73,6 @@ pub enum Kind {
     Udp { peer: Option<(u32, u16)>, replies: VecDeque<((u32, u16), Vec<u8>)>, slot: Option<usize>, allowed: Vec<(u32, u16)>, local: (u32, u16), v6: bool },
 }
 
-/// Ancillary FD queue for AF_UNIX `SCM_RIGHTS` passing (`tx`, `rx`).
-pub type FdQueue = Rc<RefCell<VecDeque<Vec<Rc<RefCell<OpenFile>>>>>>;
-
 impl Kind {
     /// The path of a file descriptor's file, for the log.
     pub fn clone_path(&self) -> Option<alloc::string::String> {
@@ -92,8 +89,8 @@ pub struct OpenFile {
     pub flags: u32,
     /// SO_RCVTIMEO in nanoseconds; 0 waits forever.
     pub recv_timeout: u64,
-    /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
-    pub unix_fds: Option<(FdQueue, FdQueue)>,
+    /// The receiving end of an AF_UNIX stream and a weak link to its peer.
+    pub unix_fds: Option<super::rights::End>,
     /// A `Kind::File` under /data that Storage holds open for this
     /// description (AArch64: the file bridge's OPEN): reads, writes and
     /// sizes go by the handle, so the description is the file itself, not

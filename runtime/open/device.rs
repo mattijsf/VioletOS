@@ -31,7 +31,7 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 // (Stored is named on AArch64 only.)
 #[allow(unused_imports)]
-pub use super::file::{FdQueue, Kind, OpenFile, Stored};
+pub use super::file::{Kind, OpenFile, Stored};
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
@@ -1995,15 +1995,18 @@ impl Runtime {
                 (r != super::syscall::EAGAIN).then_some(r)
             }
             Wait::SendMsg { fd, carrier, buf, len, rights } => {
-                let Some(sock) = self.matching_carrier(i, *fd, carrier) else {
+                if self.matching_carrier(i, *fd, carrier).is_none() {
                     return Some(super::syscall::EBADF);
-                };
+                }
+                if let Err(e) = rights.check() {
+                    return Some(e);
+                }
                 let r = self.write(i, *fd, *buf, *len, None);
                 if r == super::syscall::EAGAIN {
                     return None;
                 }
-                if r >= 0 {
-                    Self::push_unix_fds(&sock, rights.clone());
+                if r > 0 {
+                    rights.commit();
                 }
                 Some(r)
             }

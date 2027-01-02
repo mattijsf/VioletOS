@@ -60,7 +60,7 @@ pub enum Wait {
         carrier: alloc::rc::Weak<RefCell<device::OpenFile>>,
         buf: vma::Va,
         len: u32,
-        rights: Vec<FileRef>,
+        rights: Rc<super::rights::Pending>,
     },
     /// Held by a Violet Shield freeze; answered with EACCES when the app thaws.
     Frozen,
@@ -268,6 +268,7 @@ pub struct Runtime {
     pub fp: bool,
     pub(super) fp_touch_seen: u32,
     pub net: net::Net,
+    pub(super) rights: Rc<RefCell<super::rights::Budget>>,
     pub shield: ShieldPolicy,
     pub scorer: guard::ScoreLink,
     pub sentinel: sentinel::Sentinel,

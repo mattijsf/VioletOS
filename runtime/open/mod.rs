@@ -21,6 +21,7 @@ pub mod appstore;
 pub mod bundle;
 pub mod channels;
 pub mod cmsg;
+mod rights;
 /// The records apps hand the system calls, decoded from bytes already read.
 pub mod decode;
 // /data and its write-back to Storage: on AArch64 in the file bridge
@@ -572,6 +573,7 @@ impl Runtime {
             // Radio (handset) or the emulator's host relay serves the socket
             // pages (on AArch64 to the network bridge, which this asks).
             net: net::Net::new(true),
+            rights: Default::default(),
             shield: ShieldPolicy::new(),
             scorer: guard::ScoreLink::default(),
             sentinel: {

@@ -16,6 +16,17 @@ mod vma;
 #[path = "../cmsg.rs"]
 mod cmsg;
 
+// Only the strong references between receiving queues matter to these
+// tests. The integration tests exercise the runtime's full OpenFile.
+#[path = "../errno.rs"]
+mod errno;
+#[path = "../rights.rs"]
+mod rights;
+type FileRef = std::rc::Rc<std::cell::RefCell<File>>;
+struct File {
+    unix_fds: Option<rights::End>,
+}
+
 use signal::*;
 
 fn word(b: &[u8], at: usize) -> u32 {

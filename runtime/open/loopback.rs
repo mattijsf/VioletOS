@@ -301,7 +301,10 @@ impl End {
             return if ended || max == 0 { Ok(Vec::new()) } else { Err(EAGAIN) };
         }
         let n = q.len().min(max);
-        Ok(q.drain(..n).collect())
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(n).map_err(|_| ENOBUFS)?;
+        bytes.extend(q.drain(..n));
+        Ok(bytes)
     }
     /// What of `data` fits; EPIPE once this side shut down or the other
     /// closed. `now` (ns) is when, for `wakes`.
