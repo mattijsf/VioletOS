@@ -262,6 +262,16 @@ impl LocalMaps {
         (cam.x - x).hypot(cam.y - y) + need <= reach
     }
 
+    // Restrict speculation to an area already checked against every archive.
+    // around() reads a square. A circle here would reject horizontal pans
+    // near the left and right edges of that square.
+    fn online_only(&self, cam: Camera) -> bool {
+        let (x, y, reach) = self.region;
+        let [w, s, e, n] = cam.bounds(12.);
+        w >= x - reach && e <= x + reach && s >= y - reach && n <= y + reach
+            && self.grounds.iter().all(|g| g.is_empty())
+    }
+
     fn select(&mut self, catalog: &[Atlas], origin: Point, cam: Camera) -> Option<Arc<Ground>> {
         self.checked = cam;
         // Use the normal tray position so opening search never changes the source.
@@ -673,7 +683,8 @@ impl Maps {
     pub fn advance(&mut self, now: Instant) -> bool {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
-        let mut moving = self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
+        let mut moving = !self.online.as_ref().is_some_and(Online::previewing)
+            && self.tiles.as_mut().is_some_and(|cache| cache.ready(now));
         for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown] {
             moving |= sprung.advance(now);
         }
@@ -722,8 +733,13 @@ impl Maps {
             moving = true;
         }
         if !settled {
+            let velocity = self.pan_velocity(now, cam)
+                .filter(|_| self.consent.allowed())
+                .map(|(x, y)| (x / fp::SCALE, y / fp::SCALE));
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
-                online.moving(origin, cam);
+                online.moving(origin, cam, velocity, |future| {
+                    self.loaded.as_ref().is_some_and(|local| local.online_only(future))
+                });
             }
         } else if self.consent.allowed() {
             if let (Some(online), Some(origin)) = (&mut self.online, self.origin) {
@@ -785,7 +801,8 @@ impl Maps {
 
     pub fn wake(&self) -> Option<Instant> {
         let keys = self.keys.next_tick().filter(|_| self.typing);
-        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(self.tiles.as_ref().and_then(Cache::wake))
+        let painter = self.tiles.as_ref().filter(|_| !self.online.as_ref().is_some_and(Online::previewing));
+        keys.into_iter().chain(self.typing.then(|| Instant::now() + self.field.wait())).chain(painter.and_then(Cache::wake))
             .chain(self.online.as_ref().filter(|_| self.consent.allowed()).and_then(Online::wake)).min()
     }
 
@@ -1675,6 +1692,19 @@ fn square_key(cv: &mut Canvas, (x, y, side): (f32, f32, f32), glyph: &str, fill:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prediction_stays_inside_checked_empty_archive_coverage() {
+        let cam = Camera { x: 0., y: 0., z: 0.24 };
+        let mut local = LocalMaps {
+            region: (0., 0., 3400.), checked: cam,
+            grounds: vec![Arc::new(Ground::default())],
+        };
+        assert!(local.online_only(Camera { x: 2000., ..cam }));
+        assert!(!local.online_only(Camera { x: 3300., ..cam }));
+        Arc::get_mut(&mut local.grounds[0]).unwrap().parts.push(([0.; 4], Arc::default()));
+        assert!(!local.online_only(cam));
+    }
 
     #[test]
     fn drag_and_coast_predict_the_same_viewport_direction() {

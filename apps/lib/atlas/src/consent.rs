@@ -8,7 +8,7 @@ use violet::faceplate::{
 };
 use violet::Canvas;
 
-const DISCLOSURE: &str = "When you use online maps, OpenFreeMap receives your IP address and the area you view.";
+const DISCLOSURE: &str = "For online maps, OpenFreeMap receives your IP address and the area you view, including nearby tiles.";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Network {

@@ -1,6 +1,8 @@
-//! Foreground fallback for a view outside the installed maps. Only the
-//! current view survives a pan. No provider data is written to storage.
+//! Foreground fallback outside the installed maps. The source keeps a
+//! bounded working set in memory. No provider data is written to storage.
 mod downloads;
+mod memory;
+mod plan;
 use super::{
     camera::Camera,
     consent::{network, Network},
@@ -10,7 +12,7 @@ use super::{
 use downloads::{Downloads, Interest};
 use std::{
     io,
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use violet::{http, location::Point};
@@ -49,10 +51,30 @@ struct Source {
     revision: Option<String>,
     used: usize,
     downloads: Option<Downloads>,
-    pieces: Vec<(Tile, Arc<Ground>)>,
+    memory: memory::Memory,
+}
+
+// Only the latest cumulative preview matters. The final result travels
+// separately with the source, so a busy UI cannot block downloads.
+#[derive(Clone, Default)]
+struct Preview(Arc<Mutex<Option<Ground>>>);
+
+impl Preview {
+    fn publish(&self, ground: Option<Ground>) {
+        *self.0.lock().unwrap() = ground;
+    }
+
+    fn take(&self) -> Option<Ground> {
+        self.0.try_lock().ok()?.take()
+    }
 }
 
 impl Source {
+    fn can_warm(&self, count: usize) -> bool {
+        let reserved = self.downloads.as_ref().map_or(0, Downloads::reserved);
+        self.used + reserved + (downloads::LANES + count) * BODY <= SESSION
+    }
+
     fn load(
         &mut self,
         origin: Point,
@@ -60,6 +82,7 @@ impl Source {
         active: impl Fn() -> bool,
         interest: &Interest,
         metadata: &http::Transfer,
+        preview: &Preview,
         get: impl Fn(&str, usize, &http::Transfer) -> io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Option<Ground> {
         if self.revision.is_none() {
@@ -75,39 +98,48 @@ impl Source {
             return None;
         }
         let rev = self.revision.as_deref()?;
-        self.pieces.retain(|(tile, _)| tiles.contains(tile));
-        // Keep vector::visible's centre-first order among the misses. Never
-        // put a retained piece back on the wire, even after a direction change.
-        let mut missing: Vec<_> = tiles
-            .iter()
-            .copied()
-            .filter(|t| !self.pieces.iter().any(|(p, _)| p == t))
-            .collect();
-        if !missing.is_empty() && self.downloads.is_none() {
-            self.downloads = Downloads::start(interest.clone(), rev, get);
+        let mut missing = self.memory.select(origin, tiles);
+        if !missing.is_empty() {
+            plan::prioritize(&mut missing, |tile| self.memory.contains(tile));
+            preview.publish(self.memory.snapshot(origin, &missing));
+            if self.downloads.is_none() {
+                self.downloads = Downloads::start(interest.clone(), rev, get);
+            }
+            self.fill(origin, missing, active, Some(preview))?;
         }
+        self.memory.snapshot(origin, &[])
+    }
+
+    // A prediction can only populate the recent list. Its completion or
+    // failure never replaces visible ground, status or a retry deadline.
+    fn fill(
+        &mut self,
+        origin: Point,
+        mut missing: Vec<Tile>,
+        active: impl Fn() -> bool,
+        preview: Option<&Preview>,
+    ) -> Option<()> {
         while !missing.is_empty() {
             let (tile, bytes) = self
                 .downloads
                 .as_mut()?
                 .next(&missing, &mut self.used, &active)?;
             let scene = vector::decode(tile, &bytes)?;
-            self.pieces
-                .push((tile, Arc::new(Ground::of(&scene, origin))));
+            self.memory
+                .insert(tile, Ground::of(&scene, origin), preview.is_some());
             missing.retain(|t| *t != tile);
+            if let Some(output) = preview.filter(|_| !missing.is_empty() && active()) {
+                output.publish(self.memory.snapshot(origin, &missing));
+            }
         }
-
-        // Match the original draw order regardless of network completion order.
-        self.pieces.sort_by_key(|(tile, _)| *tile);
-        let mut ground = Ground::default();
-        for (tile, piece) in &self.pieces {
-            ground.parts.push((tile.bounds(origin), piece.clone()));
-        }
-        (!ground.parts.is_empty()).then_some(ground)
+        Some(())
     }
 }
 
 struct Pending {
+    ahead: Option<Camera>,
+    preview: Preview,
+    next_preview: Option<Instant>,
     metadata: http::Transfer,
     active: Option<Arc<()>>,
     reply: mpsc::Receiver<(Source, Option<Ground>)>,
@@ -134,18 +166,53 @@ impl Drop for Online {
 }
 
 impl Online {
-    // During a gesture only cancel work. Starting a new view still requires
-    // a settled camera, a local coverage miss and permission.
-    pub fn moving(&mut self, origin: Point, cam: Camera) {
-        if self.pending.is_some() {
+    // A drag can warm one leading strip after the visible view is complete.
+    // Keep four full reservations available for the next visible request.
+    pub fn moving(
+        &mut self,
+        origin: Point,
+        cam: Camera,
+        velocity: Option<(f32, f32)>,
+        online_only: impl Fn(Camera) -> bool,
+    ) {
+        if let Some(job) = &self.pending {
+            // A short pause can shrink the prediction before the tiles
+            // reach the screen. Keep the original target until we turn
+            // away or pass it. Always preserve transfers now in view.
+            if job.active.is_some()
+                && job
+                    .ahead
+                    .is_some_and(|target| plan::approaching(cam, target, velocity))
+            {
+                return;
+            }
             self.retarget(&vector::visible(origin, cam));
+            return;
         }
+        if self.view.is_empty() || !self.status.is_empty() || self.retry.is_some() {
+            return;
+        }
+        let Some((future, mut extra)) =
+            velocity.and_then(|v| plan::ahead(origin, cam, &self.view, v))
+        else {
+            return;
+        };
+        extra.retain(|&t| !self.source.memory.contains(t));
+        if extra.is_empty()
+            || self.source.downloads.is_none()
+            || !self.source.can_warm(extra.len())
+            || !online_only(future)
+            || network() != Network::Allowed
+        {
+            return;
+        }
+        self.dispatch(origin, extra, Instant::now(), fetch, Some(future));
     }
 
     fn retarget(&mut self, tiles: &[Tile]) {
         let changed = !self.same_view(tiles);
         if let Some(job) = &mut self.pending {
-            if job.active.is_none() || changed {
+            if job.active.is_none() || changed || job.ahead.is_some() {
                 job.active = None;
                 self.interest.retain(tiles);
             }
@@ -156,6 +223,14 @@ impl Online {
         tiles.len() == self.view.len() && tiles.iter().all(|t| self.view.contains(t))
     }
 
+    /// A preview has its own sharp opening frame. Leave the margin and
+    /// overview to the final result instead of repainting them for each tile.
+    pub fn previewing(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.next_preview.is_some())
+    }
+
     pub fn wake(&self) -> Option<Instant> {
         if self.pending.is_some() {
             Some(Instant::now() + Duration::from_millis(50))
@@ -164,8 +239,8 @@ impl Online {
         }
     }
 
-    /// One decoder owns the source. It can reuse in-flight tiles after a pan,
-    /// but only the current view can publish a complete ground.
+    /// Poll the final reply first. Intermediate views share a single slot
+    /// and can never be published after their camera has been superseded.
     pub fn update(&mut self, origin: Point, cam: Camera, now: Instant) -> Option<Ground> {
         if self.retry.is_some_and(|at| now < at) {
             return None;
@@ -175,8 +250,17 @@ impl Online {
         self.retarget(&tiles);
         if let Some(job) = &mut self.pending {
             let current = job.active.is_some();
+            let warming = job.ahead.is_some();
             let result = match job.reply.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if current && job.next_preview.is_none_or(|t| now >= t) {
+                        if let Some(ground) = job.preview.take() {
+                            job.next_preview = Some(now + Duration::from_millis(150));
+                            return Some(ground);
+                        }
+                    }
+                    return None;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // A lost worker cannot return its session accounting.
                     self.source.used = SESSION;
@@ -188,9 +272,7 @@ impl Online {
                 }
             };
             self.pending = None;
-            if !current {
-                self.view.clear();
-            } else {
+            if current && !warming {
                 if result.is_some() {
                     self.status = "";
                 } else if self.source.used >= SESSION {
@@ -214,14 +296,13 @@ impl Online {
                 }
                 return result;
             }
+            if !warming {
+                self.view.clear();
+            }
         }
         if tiles.is_empty() {
             self.status = "Outside online map coverage";
             self.view.clear();
-            return None;
-        }
-        if self.source.used >= SESSION {
-            self.status = "Map data limit reached";
             return None;
         }
         if self.same_view(&tiles) {
@@ -253,13 +334,30 @@ impl Online {
         now: Instant,
         get: impl Fn(&str, usize, &http::Transfer) -> io::Result<Vec<u8>> + Send + Sync + 'static,
     ) {
+        self.dispatch(origin, tiles, now, get, None);
+    }
+
+    fn dispatch(
+        &mut self,
+        origin: Point,
+        tiles: Vec<Tile>,
+        now: Instant,
+        get: impl Fn(&str, usize, &http::Transfer) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+        ahead: Option<Camera>,
+    ) {
         let (send, reply) = mpsc::channel();
+        let preview = Preview::default();
+        let output = preview.clone();
         let active = Arc::new(());
         let client = Arc::downgrade(&active);
         let metadata = http::Transfer::default();
         let token = metadata.clone();
         let interest = self.interest.clone();
-        self.view = tiles.clone();
+        let warming = ahead.is_some();
+        if !warming {
+            self.view = tiles.clone();
+        }
+        let cached = tiles.iter().all(|&tile| self.source.memory.contains(tile));
         let mut source = std::mem::take(&mut self.source);
         // If the thread cannot start, the closure (and its pool) is dropped.
         // Keep the byte accounting, including outstanding reservations.
@@ -267,24 +365,32 @@ impl Online {
         if std::thread::Builder::new()
             .name("online maps".into())
             .spawn(move || {
-                let data = source.load(
-                    origin,
-                    &tiles,
-                    || client.strong_count() > 0,
-                    &interest,
-                    &token,
-                    get,
-                );
+                let current = || client.strong_count() > 0;
+                let data = if warming {
+                    source.fill(origin, tiles, current, None);
+                    None
+                } else {
+                    source.load(origin, &tiles, current, &interest, &token, &output, get)
+                };
                 let _ = send.send((source, data));
             })
             .is_ok()
         {
             self.pending = Some(Pending {
+                ahead,
+                preview,
+                next_preview: None,
                 metadata,
                 active: Some(active),
                 reply,
             });
-            self.status = "Loading from OpenFreeMap…";
+            if !warming {
+                self.status = if cached {
+                    ""
+                } else {
+                    "Loading from OpenFreeMap…"
+                };
+            }
         } else {
             self.interest.retain(&[]);
             self.interest = Interest::default();
@@ -417,7 +523,15 @@ mod tests {
             Ok(if url == BASE { META.to_vec() } else { vec![] })
         };
         source
-            .load(DAM, &[tile], || true, &interest, &token, get.clone())
+            .load(
+                DAM,
+                &[tile],
+                || true,
+                &interest,
+                &token,
+                &Preview::default(),
+                get.clone(),
+            )
             .unwrap();
         source
             .load(
@@ -426,6 +540,7 @@ mod tests {
                 || true,
                 &interest,
                 &token,
+                &Preview::default(),
                 get,
             )
             .unwrap();
@@ -440,6 +555,7 @@ mod tests {
                 || true,
                 &interest,
                 &token,
+                &Preview::default(),
                 |_, _, _| panic!()
             )
             .is_none());
@@ -460,6 +576,7 @@ mod tests {
                 || true,
                 &Interest::default(),
                 &http::Transfer::default(),
+                &Preview::default(),
                 move |url, _, _| {
                     if url == BASE {
                         return Ok(META.to_vec());
@@ -470,5 +587,145 @@ mod tests {
             .unwrap();
         assert_eq!(ground.parts.len(), 6);
         assert!(ground.parts.iter().all(|(_, part)| !part.roads.is_empty()));
+    }
+
+    #[test]
+    fn slow_last_tile_allows_a_preview_then_a_complete_view() {
+        let cam = Camera {
+            x: 0.,
+            y: 0.,
+            z: 0.24,
+        };
+        let tiles = vector::visible(DAM, cam);
+        let Tile(z, x, y) = *tiles.last().unwrap();
+        let slow = format!("/{z}/{x}/{y}.pbf");
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let mut online = Online::default();
+        let start = Instant::now();
+        online.start(DAM, tiles.clone(), start, move |url, _, _| {
+            if url == BASE {
+                return Ok(META.to_vec());
+            }
+            if url.ends_with(&slow) {
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(Vec::new())
+        });
+        let mut next = || loop {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            if let Some(view) = online.update(DAM, cam, start) {
+                break view;
+            }
+            std::thread::yield_now();
+        };
+        let first = next();
+        assert!(!first.parts.is_empty() && first.parts.len() < tiles.len());
+        release.send(()).unwrap();
+        // Final delivery bypasses preview pacing even at the same instant.
+        let complete = next();
+        assert_eq!(complete.parts.len(), tiles.len());
+        assert!(!online.previewing());
+        assert!(online.wake().is_none());
+        assert_eq!(online.status, "");
+    }
+
+    #[test]
+    fn moving_away_discards_a_queued_preview_even_if_the_camera_returns() {
+        let cam = Camera {
+            x: 0.,
+            y: 0.,
+            z: 0.24,
+        };
+        let mut online = Online::default();
+        let (finish, block) = mpsc::channel::<()>();
+        let block = Mutex::new(block);
+        let now = Instant::now();
+        online.start(DAM, vector::visible(DAM, cam), now, move |_, _, _| {
+            let _ = block.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            Ok(META.to_vec())
+        });
+        online
+            .pending
+            .as_ref()
+            .unwrap()
+            .preview
+            .publish(Some(Ground::default()));
+        online.retarget(&[]);
+        assert!(online.update(DAM, cam, now).is_none());
+        assert!(!online.previewing());
+        drop(online);
+        drop(finish);
+    }
+
+    #[test]
+    fn a_pause_keeps_transfers_but_reversing_the_pan_cancels_them() {
+        let cam = Camera {
+            x: 700.,
+            y: 0.,
+            z: 0.24,
+        };
+        let mut online = Online::default();
+        online.view = vector::visible(DAM, cam);
+        let (future, ahead) = plan::ahead(DAM, cam, &online.view, (400., 0.)).unwrap();
+        let (send, started) = mpsc::channel();
+        let (release, block) = mpsc::channel::<()>();
+        let block = Mutex::new(block);
+        let timeout = Duration::from_secs(3);
+        online.source.downloads =
+            Downloads::start(online.interest.clone(), "v1", move |_, _, token| {
+                let _ = send.send(token.clone());
+                let _ = block.lock().unwrap().recv_timeout(timeout);
+                Ok(Vec::new())
+            });
+        online.dispatch(DAM, ahead, Instant::now(), fetch, Some(future));
+        let token = started.recv_timeout(timeout).unwrap();
+        online.moving(DAM, cam, Some((400., 0.)), |_| true);
+        // A slow sample alone would no longer predict the next column.
+        online.moving(DAM, cam, Some((95., 0.)), |_| true);
+        online.moving(DAM, cam, Some((0., 0.)), |_| true);
+        assert!(!token.cancelled());
+        online.moving(DAM, cam, Some((-400., 0.)), |_| true);
+        assert!(token.cancelled());
+        assert_eq!(online.status, "");
+        drop(online);
+        drop(release);
+    }
+
+    #[test]
+    fn a_warm_tile_costs_one_get_and_remains_usable_at_the_limit() {
+        let (send, gets) = mpsc::channel();
+        let get = move |url: &str, _: usize, _: &http::Transfer| {
+            send.send(url.to_string()).unwrap();
+            Ok(if url == BASE {
+                META.to_vec()
+            } else {
+                Vec::new()
+            })
+        };
+        let mut source = Source::default();
+        let interest = Interest::default();
+        let token = http::Transfer::default();
+        let preview = Preview::default();
+        let a = Tile(14, 8414, 5384);
+        let b = Tile(14, 8415, 5384);
+        source
+            .load(DAM, &[a], || true, &interest, &token, &preview, get.clone())
+            .unwrap();
+        source.fill(DAM, vec![b], || true, None).unwrap();
+        assert_eq!(source.memory.snapshot(DAM, &[]).unwrap().parts.len(), 1);
+        assert!(preview.take().is_none());
+        source.used = SESSION - (downloads::LANES + 2) * BODY;
+        assert!(source.can_warm(2));
+        assert!(!source.can_warm(3));
+        source.used = SESSION;
+        let view = source
+            .load(DAM, &[a, b], || true, &interest, &token, &preview, get)
+            .unwrap();
+        assert_eq!(view.parts.len(), 2);
+        assert_eq!(gets.try_iter().count(), 3); // Metadata, a and b.
     }
 }

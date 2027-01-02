@@ -26,7 +26,8 @@ Only a tap on the notice asks VioletOS for internet access. Maps waits
 for a first-use choice before contacting OpenFreeMap.
 
 - If VioletOS opens its permission dialog, the Maps manifest explains
-  that OpenFreeMap receives the IP address and the area being viewed.
+  that OpenFreeMap receives the IP address and the area being viewed,
+  including nearby tiles.
   Display takes focus. When focus returns, Maps checks the answer and
   saves the online choice only after **Allow**. It restores the zoom
   and pan relative to the next location fix. The pending request and
@@ -63,10 +64,12 @@ Compass declares no network capability.
 
 ## Reusing the raster cache across online views
 
-Once the first online view has opened, each new result repaints a sharp
-frame with the current geometry. Atlas reuses the worker, grid buffers
-and opening image and mask. Every reused image is painted from opaque
-land up. The overview is cleared as soon as the ground changes.
+Each result paints a sharp opening frame. Atlas reuses the worker, grid
+buffers, opening image and mask. At the same scale a grid cell can keep
+its pixels if every intersecting piece has the same geometry and clip.
+Changing a clip invalidates both its old and new bounds, even if the
+underlying geometry is shared. Repainted cells start with opaque land.
+The raster overview is cleared when the ground changes.
 
 Only one grid job runs at a time. If a view arrives during a paint,
 the cache keeps the newest request and sends the obsolete reply back
@@ -87,9 +90,9 @@ the expected HTTPS host and path. Tile URLs contain zoom, column and row.
 No search string or raw GPS fix goes into the request.
 
 Atlas keeps the current view separate from the order of its downloads.
-The source worker reuses decoded geometry for tiles still on screen and
-requests the remaining tiles nearest the centre first. Moving the centre
-within the same set of tiles does not trigger a reload.
+Moving within the same set of tiles keeps the current view. Online maps
+use the same projection, pixel cache, renderer and five styles as an
+installed map.
 
 `online/downloads.rs` runs up to four HTTPS GETs at once. Each slot
 reserves up to 2 MiB against the 32 MiB session budget until the source
@@ -109,14 +112,42 @@ shows the session limit. A tile exceeding the full 2 MiB allowance shows
 as unavailable. Smaller tiles elsewhere can still use the remaining
 budget. Temporary failures keep the 30-second retry.
 
-During a drag, Maps can cancel requests that have left the screen. A tile
-shared by successive views keeps its transfer. New requests wait for the
-camera to settle and the usual coverage and permission checks. The UI
-never waits for a socket or joins a worker.
+## Loading the visible map
 
-One source worker decodes replies as they arrive. It projects each piece
-into the same coordinate system as an installed map. Only a complete,
-current view can replace the displayed ground. The worker restores tile
-coordinate order before handing it to Atlas, so arrival order cannot
-change the result. Adjacent tiles share a rounded clip edge. The existing
-pixel cache, renderer and five styles draw the map.
+`online/memory.rs` holds projected geometry for the active view and up
+to 32 recent tiles. Recent tiles use only the space left by the active
+view within 12 MiB. The estimate includes spare feature, point and name
+capacity. A dense active view may exceed the retention budget on its own.
+In that case the recent list empties. Raster buffers, live snapshots and
+network replies have separate lifetimes. Changing the origin or dropping
+the source releases this cache. Nothing is written to disk.
+
+`online/plan.rs` prioritizes gaps, then detail, nearest the centre first
+within each group. A cached parent up to three zoom levels out can cover
+a missing child. Each child clips its own area, so a parent cannot paint
+over a neighbour. Maps makes no extra download just for a preview.
+
+The decoder publishes cumulative previews into one replaceable slot.
+Maps checks the final reply first and accepts previews of the current
+view at most once per 150 ms. The first can appear immediately. Only
+the final reply returns ownership of the source and its byte accounting.
+The painter defers the offscreen grid and overview during previews.
+Sorting pieces by tile coordinate keeps the final pixels independent of
+response order.
+
+## Panning
+
+After a visible view completes, a drag can start one prediction before
+the camera settles. It looks up to 600 ms or 240 logical pixels ahead,
+whichever comes first. At most three new tiles can fill the recent list.
+A prediction cannot replace the displayed view or its status. Slowing
+down keeps the original prediction alive. Turning back or passing the
+target cancels obsolete transfers and keeps those still in view.
+
+Prediction requires online consent and system network access. The
+predicted area must fit inside the region already checked against
+installed maps, with no local geometry there. The disclosure mentions
+nearby tiles because the provider can infer an area just beyond the
+screen. Predictions use the existing pool and budget and leave room
+for four full tile requests. The UI never waits for a socket or joins
+a worker.

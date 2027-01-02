@@ -133,6 +133,29 @@ impl Request {
         Budget::pan(elapsed, visible, front.area, velocity, self.missing.len())
     }
 
+    // Geometry can share a parent Arc across several clipped children.
+    // Reuse a cell only if both the clipping bounds and the data agree.
+    fn keep_unchanged(&mut self, tiles: &mut Vec<Tile>, before: &Ground, after: &Ground) {
+        if before.parts.is_empty() || after.parts.is_empty() { return; }
+        let k = self.z * f64::from(fp::SCALE);
+        let mut dirty = Vec::new();
+        for (a, b) in [(before, after), (after, before)] {
+            for (bounds @ [w, s, e, n], part) in &a.parts {
+                if !b.parts.iter().any(|(clip, peer)| clip == bounds && Arc::ptr_eq(part, peer)) {
+                    dirty.push(Rect::new((w*k).floor() as i32, (-n*k).floor() as i32,
+                                         (e*k).ceil() as i32, (-s*k).ceil() as i32).inset(-2));
+                }
+            }
+        }
+        for i in (0..tiles.len()).rev() {
+            if dirty.iter().any(|area| area.touches(tiles[i].at)) { continue; }
+            if let Some(j) = self.missing.iter().position(|at| *at == tiles[i].at) {
+                self.missing.swap_remove(j);
+                self.retained.push(tiles.swap_remove(i));
+            }
+        }
+    }
+
     fn new(cam: &Camera, z: f64, tiles: &[Tile]) -> Self {
         let (x, y) = corner(cam, cam.z);
         let view = map().offset(x.round() as i32, y.round() as i32).inset(-MARGIN);
@@ -188,8 +211,8 @@ enum Work {
     Recycle { tiles: Vec<Tile>, overview: Option<Layer> },
 }
 
-/// One worker per source and sheet. A new online view can reuse the storage,
-/// but only a complete repaint may supply pixels for the new ground.
+/// One worker per source and sheet. A new online view can reuse the storage
+/// and cells whose clipped geometry is unchanged.
 pub struct Cache {
     send: Sender<Work>,
     recent: Arc<AtomicBool>,
@@ -277,11 +300,18 @@ impl Cache {
             [tile] if tile.at.width() == map().width() && tile.at.height() == map().height() => retired.pop().map(|t| t.image),
             _ => None,
         };
+        let mut next = Request::new(cam, cam.z, &[]);
+        if self.front.z == cam.z {
+            next.keep_unchanged(&mut retired, &self.ground, ground);
+        }
         self.front = self.opening.paint(ground, &self.tones, cam, image);
-        let next = Request::new(cam, cam.z, &[]);
         self.grid = match std::mem::replace(&mut self.grid, GridJob::Idle) {
-            GridJob::Painting | GridJob::Draining(_) => GridJob::Draining(next),
-            GridJob::Staged(mut job) => {
+            GridJob::Painting => GridJob::Draining(next),
+            GridJob::Draining(mut job) => {
+                retired.append(&mut job.retained);
+                GridJob::Draining(next)
+            }
+            GridJob::Opening(mut job) | GridJob::Staged(mut job) => {
                 retired.append(&mut job.retained);
                 GridJob::Opening(next)
             }
@@ -562,6 +592,25 @@ mod tests {
         assert!(cache.show(&mut actual, cam, Instant::now()));
         ground::paint(&mut expected, ground, cam, &cache.tones);
         assert!(actual.px.iter().eq(expected.px.iter()), "old geometry survived the update");
+    }
+
+    #[test]
+    fn a_shared_overview_cannot_keep_pixels_outside_its_new_clip() {
+        let _look = crate::worn();
+        let cam = Camera { x: 0., y: 0., z: 0.5 };
+        let water = pond();
+        let view = |west| Arc::new(Ground {
+            parts: vec![([west, -500., 100., 500.], water.clone())], ..Ground::default()
+        });
+        let region = (0., 0., 2000.);
+        let mut cache = Cache::new(&view(-300.), &Tones::now(), &cam, region).unwrap();
+        finish(&mut cache);
+        let clipped = view(0.);
+        cache.refresh(&clipped, &cam, region);
+        let GridJob::Opening(job) = &cache.grid else { panic!() };
+        assert!(!job.retained.is_empty() && !job.missing.is_empty());
+        finish(&mut cache);
+        check_view(&mut cache, &clipped, &cam);
     }
 
     #[test]

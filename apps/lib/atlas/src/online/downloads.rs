@@ -8,7 +8,7 @@ use std::{
 };
 use violet::http;
 
-const LANES: usize = 4;
+pub(super) const LANES: usize = 4;
 
 #[derive(Clone, Default)]
 pub(super) struct Interest(Arc<Mutex<Vec<(Tile, http::Transfer)>>>);
